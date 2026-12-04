@@ -362,7 +362,7 @@
     s=s.replace(/\*\*([^*]+)\*\*/g,"<strong>$1</strong>").replace(/__([^_]+)__/g,"<strong>$1</strong>");
     s=s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g,"$1<em>$2</em>").replace(/(^|[^_])_([^_\n]+)_(?!_)/g,"$1<em>$2</em>");
     s=s.replace(/~~([^~]+)~~/g,"<del>$1</del>");
-    s=s.replace(/\u0000I([A-Za-z0-9+/=]+)\u0000/g,(_,b)=>{ let c=""; try{c=decodeURIComponent(escape(atob(b)));}catch{} return '<code class="inline">'+esc(c)+'</code>'; });
+    s=s.replace(/\u0000I([A-Za-z0-9+/=]+)\u0000/g,(_,b)=>{ let c=""; try{c=decodeURIComponent(escape(atob(b)));}catch{} return '<code class="inline">'+c+'</code>'; });
     return s;
   }
   function markdown(raw){
