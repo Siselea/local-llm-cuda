@@ -3297,6 +3297,13 @@ extern "C" __global__ void attn_tiled(const float* __restrict__ q,
   const int grp = 32 / EL;
   const int qblk = lane / grp;
   const int qoff = (lane % grp) * EL;
+  // Quantized KV rows are stored in 32-value blocks (Q8_0 34 B, Q4_0 18 B).
+  // When 32 % EL == 0 (D in {32,64,128,256}) a lane's EL consecutive dims always
+  // stay inside one block: keep the original fast path.  For D in {96,160,192,224}
+  // the slice straddles blocks, so those sizes decode per element through kv_get()
+  // (KERNEL-AUDIT-V019 #1).
+  const bool kv_fast = ((32 % EL) == 0);
+
   const int cb = kv_block_bytes(kv_type);
   const int rowb = kv_row_bytes(kv_type, D);
   const long long row0 = (long long)kvh * max_seq;
@@ -3315,28 +3322,35 @@ extern "C" __global__ void attn_tiled(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) dot += qr[e] * __ldg(kp + e);
-    } else if (kv_type == 1) {
-      const unsigned char* kp = Kq + (row0 + j) * rowb + qblk * 34;
-      const float dq = half_to_float(*(const unsigned short*)kp);
-      const signed char* qs = (const signed char*)(kp + 2) + qoff;
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        if (e < EL) dot += qr[e] * (float)qs[e];
-      dot *= dq;
     } else {
-      const unsigned char* kp = Kq + (row0 + j) * rowb + qblk * 18;
-      const float dq = half_to_float(*(const unsigned short*)kp);
-      const unsigned char* nb = kp + 2;
+      const unsigned char* krow = Kq + (row0 + j) * rowb;
+      if (kv_fast) {
+        const unsigned char* kp = krow + qblk * kv_block_bytes(kv_type);
+        const float dq = half_to_float(*(const unsigned short*)kp);
+        if (kv_type == 1) {
+          const signed char* qs = (const signed char*)(kp + 2) + qoff;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        if (e < EL) {
-          const int idx = qoff + e;
-          const unsigned char byte = nb[idx & 15];
-          const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
-          dot += qr[e] * (float)(qv - 8);
+          for (int e = 0; e < 8; ++e)
+            if (e < EL) dot += qr[e] * (float)qs[e];
+          dot *= dq;
+        } else {
+          const unsigned char* nb = kp + 2;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            if (e < EL) {
+              const int idx = qoff + e;
+              const unsigned char byte = nb[idx & 15];
+              const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
+              dot += qr[e] * (float)(qv - 8);
+            }
+          }
+          dot *= dq;
         }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (e < EL) dot += qr[e] * kv_get(kv_type, krow, e0 + e);
       }
-      dot *= dq;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
@@ -3355,25 +3369,32 @@ extern "C" __global__ void attn_tiled(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) acc[e] += p * __ldg(vp + e);
-    } else if (kv_type == 1) {
-      const unsigned char* vp = Vq + (row0 + j) * rowb + qblk * 34;
-      const float dq = half_to_float(*(const unsigned short*)vp);
-      const signed char* qs = (const signed char*)(vp + 2) + qoff;
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        if (e < EL) acc[e] += p * ((float)qs[e] * dq);
     } else {
-      const unsigned char* vp = Vq + (row0 + j) * rowb + qblk * 18;
-      const float dq = half_to_float(*(const unsigned short*)vp);
-      const unsigned char* nb = vp + 2;
+      const unsigned char* vrow = Vq + (row0 + j) * rowb;
+      if (kv_fast) {
+        const unsigned char* vp = vrow + qblk * kv_block_bytes(kv_type);
+        const float dq = half_to_float(*(const unsigned short*)vp);
+        if (kv_type == 1) {
+          const signed char* qs = (const signed char*)(vp + 2) + qoff;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        if (e < EL) {
-          const int idx = qoff + e;
-          const unsigned char byte = nb[idx & 15];
-          const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
-          acc[e] += p * ((float)(qv - 8) * dq);
+          for (int e = 0; e < 8; ++e)
+            if (e < EL) acc[e] += p * ((float)qs[e] * dq);
+        } else {
+          const unsigned char* nb = vp + 2;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            if (e < EL) {
+              const int idx = qoff + e;
+              const unsigned char byte = nb[idx & 15];
+              const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
+              acc[e] += p * ((float)(qv - 8) * dq);
+            }
+          }
         }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (e < EL) acc[e] += p * kv_get(kv_type, vrow, e0 + e);
       }
     }
   }
@@ -3428,6 +3449,13 @@ extern "C" __global__ void attn_tiled_gqa(const float* __restrict__ q,
   const int grp = 32 / EL;
   const int qblk = lane / grp;
   const int qoff = (lane % grp) * EL;
+  // Quantized KV rows are stored in 32-value blocks (Q8_0 34 B, Q4_0 18 B).
+  // When 32 % EL == 0 (D in {32,64,128,256}) a lane's EL consecutive dims always
+  // stay inside one block: keep the original fast path.  For D in {96,160,192,224}
+  // the slice straddles blocks, so those sizes decode per element through kv_get()
+  // (KERNEL-AUDIT-V019 #1).
+  const bool kv_fast = ((32 % EL) == 0);
+
   const int rowb = kv_row_bytes(kv_type, D);
   const long long row0 = (long long)kvh * max_seq;
   const bool f32_wide = (kv_type == 0 && wide && EL == 8);
@@ -3456,28 +3484,35 @@ extern "C" __global__ void attn_tiled_gqa(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) dot += qr[e] * __ldg(kp + e);
-    } else if (kv_type == 1) {
-      const unsigned char* kp = Kq + (row0 + j) * rowb + qblk * 34;
-      const float dq = half_to_float(*(const unsigned short*)kp);
-      const signed char* qs = (const signed char*)(kp + 2) + qoff;
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        if (e < EL) dot += qr[e] * (float)qs[e];
-      dot *= dq;
     } else {
-      const unsigned char* kp = Kq + (row0 + j) * rowb + qblk * 18;
-      const float dq = half_to_float(*(const unsigned short*)kp);
-      const unsigned char* nb = kp + 2;
+      const unsigned char* krow = Kq + (row0 + j) * rowb;
+      if (kv_fast) {
+        const unsigned char* kp = krow + qblk * kv_block_bytes(kv_type);
+        const float dq = half_to_float(*(const unsigned short*)kp);
+        if (kv_type == 1) {
+          const signed char* qs = (const signed char*)(kp + 2) + qoff;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        if (e < EL) {
-          const int idx = qoff + e;
-          const unsigned char byte = nb[idx & 15];
-          const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
-          dot += qr[e] * (float)(qv - 8);
+          for (int e = 0; e < 8; ++e)
+            if (e < EL) dot += qr[e] * (float)qs[e];
+          dot *= dq;
+        } else {
+          const unsigned char* nb = kp + 2;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            if (e < EL) {
+              const int idx = qoff + e;
+              const unsigned char byte = nb[idx & 15];
+              const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
+              dot += qr[e] * (float)(qv - 8);
+            }
+          }
+          dot *= dq;
         }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (e < EL) dot += qr[e] * kv_get(kv_type, krow, e0 + e);
       }
-      dot *= dq;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
@@ -3505,25 +3540,32 @@ extern "C" __global__ void attn_tiled_gqa(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) acc[e] += p * __ldg(vp + e);
-    } else if (kv_type == 1) {
-      const unsigned char* vp = Vq + (row0 + j) * rowb + qblk * 34;
-      const float dq = half_to_float(*(const unsigned short*)vp);
-      const signed char* qs = (const signed char*)(vp + 2) + qoff;
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        if (e < EL) acc[e] += p * ((float)qs[e] * dq);
     } else {
-      const unsigned char* vp = Vq + (row0 + j) * rowb + qblk * 18;
-      const float dq = half_to_float(*(const unsigned short*)vp);
-      const unsigned char* nb = vp + 2;
+      const unsigned char* vrow = Vq + (row0 + j) * rowb;
+      if (kv_fast) {
+        const unsigned char* vp = vrow + qblk * kv_block_bytes(kv_type);
+        const float dq = half_to_float(*(const unsigned short*)vp);
+        if (kv_type == 1) {
+          const signed char* qs = (const signed char*)(vp + 2) + qoff;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        if (e < EL) {
-          const int idx = qoff + e;
-          const unsigned char byte = nb[idx & 15];
-          const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
-          acc[e] += p * ((float)(qv - 8) * dq);
+          for (int e = 0; e < 8; ++e)
+            if (e < EL) acc[e] += p * ((float)qs[e] * dq);
+        } else {
+          const unsigned char* nb = vp + 2;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            if (e < EL) {
+              const int idx = qoff + e;
+              const unsigned char byte = nb[idx & 15];
+              const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
+              acc[e] += p * ((float)(qv - 8) * dq);
+            }
+          }
         }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (e < EL) acc[e] += p * kv_get(kv_type, vrow, e0 + e);
       }
     }
   }
@@ -3820,6 +3862,13 @@ extern "C" __global__ void attn_tiled_pre(const float* __restrict__ q,
   const int grp = 32 / EL;
   const int qblk = lane / grp;
   const int qoff = (lane % grp) * EL;
+  // Quantized KV rows are stored in 32-value blocks (Q8_0 34 B, Q4_0 18 B).
+  // When 32 % EL == 0 (D in {32,64,128,256}) a lane's EL consecutive dims always
+  // stay inside one block: keep the original fast path.  For D in {96,160,192,224}
+  // the slice straddles blocks, so those sizes decode per element through kv_get()
+  // (KERNEL-AUDIT-V019 #1).
+  const bool kv_fast = ((32 % EL) == 0);
+
   const int rowb = kv_row_bytes(kv_type, D);
   const long long row0 = (long long)kvh * max_seq;
   const float* qh = q + ((long long)i * n_head + h) * D + e0;
@@ -3848,28 +3897,35 @@ extern "C" __global__ void attn_tiled_pre(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) dot += qr[e] * __ldg(kp + e);
-    } else if (kv_type == 1) {
-      const unsigned char* kp = Kq + (row0 + j) * rowb + qblk * 34;
-      const float dq = half_to_float(*(const unsigned short*)kp);
-      const signed char* qs = (const signed char*)(kp + 2) + qoff;
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        if (e < EL) dot += qr[e] * (float)qs[e];
-      dot *= dq;
     } else {
-      const unsigned char* kp = Kq + (row0 + j) * rowb + qblk * 18;
-      const float dq = half_to_float(*(const unsigned short*)kp);
-      const unsigned char* nb = kp + 2;
+      const unsigned char* krow = Kq + (row0 + j) * rowb;
+      if (kv_fast) {
+        const unsigned char* kp = krow + qblk * kv_block_bytes(kv_type);
+        const float dq = half_to_float(*(const unsigned short*)kp);
+        if (kv_type == 1) {
+          const signed char* qs = (const signed char*)(kp + 2) + qoff;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        if (e < EL) {
-          const int idx = qoff + e;
-          const unsigned char byte = nb[idx & 15];
-          const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
-          dot += qr[e] * (float)(qv - 8);
+          for (int e = 0; e < 8; ++e)
+            if (e < EL) dot += qr[e] * (float)qs[e];
+          dot *= dq;
+        } else {
+          const unsigned char* nb = kp + 2;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            if (e < EL) {
+              const int idx = qoff + e;
+              const unsigned char byte = nb[idx & 15];
+              const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
+              dot += qr[e] * (float)(qv - 8);
+            }
+          }
+          dot *= dq;
         }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (e < EL) dot += qr[e] * kv_get(kv_type, krow, e0 + e);
       }
-      dot *= dq;
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
@@ -3891,25 +3947,32 @@ extern "C" __global__ void attn_tiled_pre(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) acc[e] += p * __ldg(vp + e);
-    } else if (kv_type == 1) {
-      const unsigned char* vp = Vq + (row0 + j) * rowb + qblk * 34;
-      const float dq = half_to_float(*(const unsigned short*)vp);
-      const signed char* qs = (const signed char*)(vp + 2) + qoff;
-#pragma unroll
-      for (int e = 0; e < 8; ++e)
-        if (e < EL) acc[e] += p * ((float)qs[e] * dq);
     } else {
-      const unsigned char* vp = Vq + (row0 + j) * rowb + qblk * 18;
-      const float dq = half_to_float(*(const unsigned short*)vp);
-      const unsigned char* nb = vp + 2;
+      const unsigned char* vrow = Vq + (row0 + j) * rowb;
+      if (kv_fast) {
+        const unsigned char* vp = vrow + qblk * kv_block_bytes(kv_type);
+        const float dq = half_to_float(*(const unsigned short*)vp);
+        if (kv_type == 1) {
+          const signed char* qs = (const signed char*)(vp + 2) + qoff;
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        if (e < EL) {
-          const int idx = qoff + e;
-          const unsigned char byte = nb[idx & 15];
-          const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
-          acc[e] += p * ((float)(qv - 8) * dq);
+          for (int e = 0; e < 8; ++e)
+            if (e < EL) acc[e] += p * ((float)qs[e] * dq);
+        } else {
+          const unsigned char* nb = vp + 2;
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            if (e < EL) {
+              const int idx = qoff + e;
+              const unsigned char byte = nb[idx & 15];
+              const int qv = (idx < 16) ? (int)(byte & 0xF) : (int)(byte >> 4);
+              acc[e] += p * ((float)(qv - 8) * dq);
+            }
+          }
         }
+      } else {
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          if (e < EL) acc[e] += p * kv_get(kv_type, vrow, e0 + e);
       }
     }
   }
