@@ -1898,21 +1898,12 @@ extern "C" __global__ void gemv_q6_k_bm(const unsigned char* __restrict__ w,
 )cuda";
 
 inline const char* kF32ToHalf = R"cuda(
-__device__ __forceinline__ unsigned short f32_to_f16_bits(float f) {
-  unsigned int x;
-  memcpy(&x, &f, 4);
-  const unsigned int sign = (x >> 16) & 0x8000u;
-  int e = (int)((x >> 23) & 0xff) - 127 + 15;
-  const unsigned int mant = x & 0x7fffffu;
-  if (e <= 0) return (unsigned short)sign;
-  if (e >= 31) return (unsigned short)(sign | 0x7c00u);
-  return (unsigned short)(sign | ((unsigned int)e << 10) | (mant >> 13));
-}
-
+// Single-source conversion from engine::fp16::kDeviceSrc (prepended via kQuantCommon):
+// round-to-nearest-even incl. subnormals, bit-identical to the host reference.
 extern "C" __global__ void f32_to_half(const float* __restrict__ in,
                                        unsigned short* __restrict__ out, long long n) {
   const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = f32_to_f16_bits(in[i]);
+  if (i < n) out[i] = float_to_half_bits(in[i]);
 }
 )cuda";
 
@@ -1953,16 +1944,7 @@ extern "C" __global__ void transpose_f16(const float* __restrict__ src,
   for (int j = 0; j < 32; j += 8)
     if (tx < rows && (ty + j) < cols) {
       const float v = tile[threadIdx.x][threadIdx.y + j];
-      unsigned int u;
-      memcpy(&u, &v, 4);
-      const unsigned int sign = (u >> 16) & 0x8000u;
-      int e = (int)((u >> 23) & 0xff) - 127 + 15;
-      const unsigned int mant = u & 0x7fffffu;
-      unsigned short h;
-      if (e <= 0) h = (unsigned short)sign;
-      else if (e >= 31) h = (unsigned short)(sign | 0x7c00u);
-      else h = (unsigned short)(sign | ((unsigned int)e << 10) | (mant >> 13));
-      dst[(long long)tx * cols + (ty + j)] = h;
+      dst[(long long)tx * cols + (ty + j)] = float_to_half_bits(v);
     }
 }
 )cuda";
@@ -3698,7 +3680,7 @@ extern "C" __global__ void dequant_q8_0_f16(const unsigned char* __restrict__ bl
   const float d = half_to_float(*(const unsigned short*)(p));
   const signed char* q = (const signed char*)(p + 2);
   const int l = threadIdx.x;
-  out[b * 32 + l] = (unsigned short)f32_to_f16_bits(d * (float)q[l]);
+  out[b * 32 + l] = float_to_half_bits(d * (float)q[l]);
 }
 
 // ---- dequant to fp16, one super-block per warp ---------------------------------
