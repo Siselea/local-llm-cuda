@@ -129,6 +129,11 @@ bool parse_ipv4(const std::string& host, uint32_t* out, std::string* err) {
 constexpr size_t kMaxHeaderBytes = 64 * 1024;
 constexpr size_t kMaxBodyBytes = 32 * 1024 * 1024;
 constexpr int kRecvTimeoutMs = 30000;
+// Accepted sockets get an explicit write timeout (audit v0.1.9 #3): the listening
+// socket's 30 s SO_SNDTIMEO is inherited by accepted sockets on Windows, which lets a
+// client that stops reading hold the single-threaded server for 30 s.  10 s bounds
+// that window while leaving slow local clients enough headroom.
+constexpr int kSendTimeoutMs = 10000;
 
 // Strict Content-Length: ASCII digits only, no sign, no empty value, bounded so the
 // conversion cannot overflow.  `TooLarge` means syntactically valid but above the
@@ -616,6 +621,11 @@ bool Server::run(std::string* err) {
       int rcv_timeout = 5000;  // ms
       ws.setsockopt(c, SOL_SOCKET, SO_RCVTIMEO,
                     reinterpret_cast<const char*>(&rcv_timeout), sizeof(rcv_timeout));
+      // Bound the write-blocking window for clients that stop reading the response
+      // body (probe: tools/serve_send_timeout_probe.py; the listen socket sets 30 s).
+      int snd_timeout = kSendTimeoutMs;
+      ws.setsockopt(c, SOL_SOCKET, SO_SNDTIMEO,
+                    reinterpret_cast<const char*>(&snd_timeout), sizeof(snd_timeout));
     }
     char ip[64] = {0};
     std::snprintf(ip, sizeof(ip), "%u.%u.%u.%u",

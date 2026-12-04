@@ -541,3 +541,17 @@ curl -H "X-API-Key: <token>"             http://127.0.0.1:7030/v1/models
 - 未设置 `--api-key` 时行为与旧版完全一致（向后兼容）。
 - 回归：`tests/test_serve_auth.cpp`（策略单测）、`tools/serve_api_key_probe.py`（真实
   HTTP 矩阵：loopback/LAN × 无 key/错 key/正确 key + health 豁免 + require-loopback）。
+
+### 5.13 慢读客户端的发送超时（10 s，2026-12-04 审计 #3）
+
+旧行为：accepted socket 继承 listen socket 的 `SO_SNDTIMEO=30 s`。客户端发大请求后**只读 header
+不读 body** 时，服务端 `send()` 阻塞，单线程的 `/health` 等全部被卡住，最长 30 s（实测 30.0 s）。
+
+现在 `src/http_server.cpp` 在 accept 后对每个连接显式设置 **10 s `SO_SNDTIMEO`**：
+- 慢读客户端最多阻塞 10 s，写超时后 handler 的 send 失败、生成中止（既有 abort 路径）；
+- 正常客户端完全不受影响（本地读取远快于 10 s）；
+- 验收：`tools/serve_send_timeout_probe.py` 实测阻塞 **10.0 s**（旧 30.0 s），客户端关闭后
+  0.0 s 恢复；`tools/verify_serve.sh` 22/22 GREEN。
+
+> 仍属单线程产品设计的已知面：任何"不读响应"的客户端会占用服务 ≤10 s/连接；对 LAN 暴露时
+> 建议同时启用 §5.12 的 API key，并只在可信网络使用。

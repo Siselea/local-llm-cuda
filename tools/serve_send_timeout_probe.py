@@ -17,8 +17,8 @@ import urllib.request
 from pathlib import Path
 
 MODEL = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
-BIN = "build/wt_http503/build/engine.exe"
-PORT = 7028
+BIN = os.environ.get("ENGINE_BIN") or "build/engine.exe"
+PORT = int(os.environ.get("SERVE_PROBE_PORT") or 7028)
 
 
 def health(timeout):
