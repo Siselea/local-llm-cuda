@@ -717,19 +717,29 @@ std::vector<std::string> validate(Model& m) {
     }
   }
 
-  // tensor span coverage: overlaps and file bounds
-  std::vector<std::pair<uint64_t, std::pair<uint64_t, std::string>>> spans;
+  // tensor span coverage: overlaps and file bounds.  safetensors tensors carry offsets
+  // relative to their own shard file, so spans are only comparable inside one file:
+  // a split model stores every shard's data section starting at the same absolute
+  // position (8 + header length), which used to be reported as "tensor overlap" (#2).
+  std::map<std::string, std::vector<std::pair<uint64_t, std::pair<uint64_t, std::string>>>>
+      spans_by_file;
   for (const auto& t : m.tensors)
-    spans.push_back({t.file_offset, {t.file_offset + t.nbytes, t.name}});
-  std::sort(spans.begin(), spans.end());
-  for (size_t i = 1; i < spans.size(); ++i) {
-    const auto& prev = spans[i - 1];
-    const auto& cur = spans[i];
-    if (cur.first < prev.second.first)
-      errs.push_back("tensor overlap: " + prev.second.second + " > " + cur.second.second);
+    spans_by_file[t.file].push_back({t.file_offset, {t.file_offset + t.nbytes, t.name}});
+  for (auto& [file, spans] : spans_by_file) {
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i) {
+      const auto& prev = spans[i - 1];
+      const auto& cur = spans[i];
+      if (cur.first < prev.second.first)
+        errs.push_back("tensor overlap" + (file.empty() ? std::string() : " in " + file) + ": " +
+                       prev.second.second + " > " + cur.second.second);
+    }
+    // GGUF: one file object, so the model's file size bounds the data section.  For
+    // safetensors each shard was already bounds-checked by st::read_file.
+    if (file.empty() && !spans.empty() && m.file_size &&
+        spans.back().second.first > m.file_size)
+      errs.push_back("tensor data exceeds file size");
   }
-  if (!spans.empty() && m.file_size && spans.back().second.first > m.file_size)
-    errs.push_back("tensor data exceeds file size");
 
   // vocab vs embedding rows
   for (const auto& t : m.tensors) {
@@ -830,7 +840,7 @@ Model build_ir_from_hf(const std::string& dir) {
     for (const char* s : bad) {
       if (ends_with(name, s))
         throw std::runtime_error(name + ": quantized safetensors container (AWQ/GPTQ) is not "
-                                        "supported in v0; use BF16/F16/FP8 safetensors");
+                                        "supported in v0; use BF16/F16 safetensors");
     }
   }
 
@@ -885,6 +895,11 @@ Model build_ir_from_hf(const std::string& dir) {
                         cfg.find("chat_template") != nullptr;
 
   for (const auto& [name, t] : shards.tensors) {
+    // #8: FP8 is not implemented (dtype_bytes recognises it only to reject it clearly).
+    if (t.dtype.rfind("F8_", 0) == 0)
+      throw std::runtime_error(name + ": FP8 (" + t.dtype +
+                               ") safetensors are not implemented in this build; convert the "
+                               "model to BF16 or F16");
     TensorDesc d;
     d.name = name;
     d.shape = t.shape;
@@ -895,6 +910,7 @@ Model build_ir_from_hf(const std::string& dir) {
     d.role = classify_hf(name);
     d.layer = layer_of_hf(name);
     d.file_offset = t.data_start + t.begin;
+    d.file = t.file;
     d.nbytes = t.nbytes();
     d.n_elements = t.n_elements();
     m.quant_mix[d.dtype] += d.nbytes;

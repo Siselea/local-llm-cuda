@@ -19,6 +19,11 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <psapi.h>
+#endif
+
 #include "engine/gguf.h"
 #include "engine/ir.h"
 #include "engine/st.h"
@@ -397,6 +402,232 @@ void test_ir_geometry() {
   }
 }
 
+// ============================ v0.1.9 external audit (loader group) ==========
+// Windows peak working set without linking psapi (dynamic lookup, Win7+ K32 export).
+uint64_t peak_working_set() {
+#ifdef _WIN32
+  using Fn = BOOL(WINAPI*)(HANDLE, PROCESS_MEMORY_COUNTERS*, DWORD);
+  static Fn fn = []() -> Fn {
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    if (!k) return nullptr;
+    return reinterpret_cast<Fn>(GetProcAddress(k, "K32GetProcessMemoryInfo"));
+  }();
+  PROCESS_MEMORY_COUNTERS pmc{};
+  if (!fn || !fn(GetCurrentProcess(), &pmc, static_cast<DWORD>(sizeof(pmc)))) return 0;
+  return static_cast<uint64_t>(pmc.PeakWorkingSetSize);
+#else
+  return 0;
+#endif
+}
+
+// Write a GGUF kv entry that declares an ARRAY of `n` elements of `elem_type` and then
+// (deliberately) provides no payload -- the reader must reject it before allocating.
+void kv_array_declared(GgufWriter& w, const std::string& key, uint32_t elem_type,
+                       uint64_t n) {
+  w.kv_key(key);
+  w.u32(9);  // ARRAY
+  w.u32(elem_type);
+  w.u64(n);
+  ++w.n_kv;
+}
+
+// #3: a tiny file that declares a huge captured tokenizer string array.  Pre-fix the
+// reader called reserve(1e8) (multi-GB) before noticing the file had no such payload.
+void test_gguf_string_array_dos(const std::string& dir) {
+  const uint64_t huge = 100000000ull;  // old constant cap
+  {
+    GgufWriter w;
+    kv_array_declared(w, "tokenizer.ggml.tokens", 8 /*STRING*/, huge);
+    const auto path = write_file(dir, "v019_strarray_tokens.gguf", w.finish(32));
+    const uint64_t peak_before = peak_working_set();
+    bool threw = false;
+    std::string msg;
+    try {
+      gguf::read(path, {"tokenizer.ggml.tokens"});
+    } catch (const std::exception& e) {
+      threw = true;
+      msg = e.what();
+    }
+    const uint64_t peak_after = peak_working_set();
+    check(threw, "huge captured string array rejected");
+    check(msg.find("allowed limit") != std::string::npos,
+          "huge captured string array rejected by the allocation bound");
+    if (peak_before != 0 && peak_after > peak_before) {
+      const uint64_t grown = peak_after - peak_before;
+      check(grown < (256ull << 20), "huge string array rejected without GBs of allocation");
+    }
+  }
+  {
+    // tokens are capped at 4 MiB entries even if the file could hold more.
+    GgufWriter w;
+    kv_array_declared(w, "tokenizer.ggml.tokens", 8, (4ull << 20) + 1);
+    const auto path = write_file(dir, "v019_strarray_tokens_cap.gguf", w.finish(32));
+    std::string msg;
+    try {
+      gguf::read(path, {"tokenizer.ggml.tokens"});
+    } catch (const std::exception& e) {
+      msg = e.what();
+    }
+    check(msg.find("allowed limit") != std::string::npos,
+          "tokenizer array cap (4 MiB entries) enforced");
+  }
+  {
+    // Numeric arrays are bounded by the remaining file bytes as well.
+    GgufWriter w;
+    kv_array_declared(w, "some.numeric.array", 10 /*UINT64*/, 100000000ull);
+    const auto path = write_file(dir, "v019_numeric_array.gguf", w.finish(32));
+    check(rejects(path, "huge numeric array"), "huge numeric array payload rejected");
+  }
+}
+
+// #2: a legal split safetensors model (two shards, each tensor at offset 0 of its own
+// shard) must not be reported as overlapping.  st::read_file still rejects a real
+// within-file overlap.
+void test_multishard_overlap(const std::string& dir) {
+  namespace fs = std::filesystem;
+  const std::string d = (fs::path(dir) / "v019_multishard").string();
+  std::error_code ec;
+  fs::create_directories(d, ec);
+  write_file(d, "config.json",
+             R"({"model_type":"llama","num_hidden_layers":1,"hidden_size":8,)"
+             R"("intermediate_size":16,"vocab_size":8,"num_attention_heads":2,)"
+             R"("num_key_value_heads":2,"max_position_embeddings":128})");
+  // Each shard: one BF16 [8, 8] tensor at data_offsets [0, 128] (offset is per-shard).
+  st_file(d, "shard-00001.safetensors",
+          R"({"model.embed_tokens.weight":{"dtype":"BF16","shape":[8,8],)"
+          R"("data_offsets":[0,128]}})",
+          128);
+  st_file(d, "shard-00002.safetensors",
+          R"({"lm_head.weight":{"dtype":"BF16","shape":[8,8],"data_offsets":[0,128]}})",
+          128);
+  write_file(d, "model.safetensors.index.json",
+             R"({"weight_map":{"model.embed_tokens.weight":"shard-00001.safetensors",)"
+             R"("lm_head.weight":"shard-00002.safetensors"}})");
+  try {
+    st::Shards shards = st::load_dir(d);
+    check(shards.tensors.size() == 2, "dual-shard model loads both tensors");
+    ir::Model m = ir::build_ir_from_hf(d);
+    const auto errs = ir::validate(m);
+    bool overlap = false;
+    for (const auto& e : errs)
+      if (e.find("tensor overlap") != std::string::npos) overlap = true;
+    check(!overlap, "cross-shard offsets are not reported as tensor overlap");
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: legal dual-shard model rejected: %s\n", e.what());
+    ++g_failures;
+  }
+  // A genuine overlap inside one file is still rejected (and now caught in st::read_file).
+  check(st_rejects(st_file(dir, "v019_overlap.st",
+                            R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},)"
+                            R"("b":{"dtype":"F32","shape":[1],"data_offsets":[4,8]}})", 8)),
+        "within-file overlapping tensors rejected");
+}
+
+// #4: shard paths from model.safetensors.index.json must stay inside the model directory.
+void test_shard_path_escape(const std::string& dir) {
+  namespace fs = std::filesystem;
+  const std::string d = (fs::path(dir) / "v019_escape").string();
+  const std::string outside = (fs::path(dir) / "v019_outside").string();
+  const std::string sub = (fs::path(d) / "sub").string();
+  std::error_code ec;
+  fs::create_directories(sub, ec);
+  fs::create_directories(outside, ec);
+  write_file(d, "config.json", R"({"model_type":"llama","num_hidden_layers":1,"hidden_size":8,)"
+                               R"("intermediate_size":16,"vocab_size":8,"num_attention_heads":2,)"
+                               R"("num_key_value_heads":2})");
+  const std::string hdr = R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}})";
+  st_file(outside, "outside.safetensors", hdr, 8);
+  st_file(sub, "ok.safetensors", hdr, 8);
+
+  auto write_index = [&](const std::string& shard) {
+    write_file(d, "model.safetensors.index.json",
+               R"({"weight_map":{"a":")" + shard + R"("}})");
+  };
+  auto load_msg = [&]() {
+    try {
+      st::load_dir(d);
+      return std::string("NO-ERROR");
+    } catch (const std::exception& e) {
+      return std::string(e.what());
+    }
+  };
+  write_index("../v019_outside/outside.safetensors");
+  check(load_msg().find("escapes") != std::string::npos,
+        "shard path ../outside rejected");
+#ifdef _WIN32
+  write_index("C:/Windows/win.ini");
+#else
+  write_index("/etc/passwd");
+#endif
+  check(load_msg().find("must be relative") != std::string::npos,
+        "absolute shard path rejected");
+  write_index("sub/../../v019_outside/outside.safetensors");
+  check(load_msg().find("escapes") != std::string::npos,
+        "shard path sub/../../outside rejected");
+  write_index("sub/ok.safetensors");
+  check(load_msg() == "NO-ERROR", "legal sub/dir shard accepted");
+}
+
+// #6: shape products in Tensor::n_elements() must not wrap around.
+void test_n_elements_overflow() {
+  st::Tensor t;
+  t.shape = {1ull << 32, 1ull << 32};
+  bool threw = false;
+  try {
+    (void)t.n_elements();
+  } catch (const std::exception&) {
+    threw = true;
+  }
+  check(threw, "n_elements overflow rejected");
+  st::Tensor ok;
+  ok.shape = {2, 3};
+  check(ok.n_elements() == 6, "n_elements normal product");
+}
+
+// #8: FP8 is not implemented -- say so explicitly, and do not advertise it for AWQ/GPTQ.
+void test_fp8_message(const std::string& dir) {
+  namespace fs = std::filesystem;
+  auto hf_dir = [&](const std::string& name) {
+    const std::string d = (fs::path(dir) / name).string();
+    std::error_code ec;
+    fs::create_directories(d, ec);
+    write_file(d, "config.json", R"({"model_type":"llama","num_hidden_layers":1,"hidden_size":8,)"
+                                 R"("intermediate_size":16,"vocab_size":8,"num_attention_heads":2,)"
+                                 R"("num_key_value_heads":2})");
+    return d;
+  };
+  {
+    const std::string d = hf_dir("v019_fp8");
+    st_file(d, "model.safetensors",
+            R"({"model.embed_tokens.weight":{"dtype":"F8_E4M3","shape":[8,8],)"
+            R"("data_offsets":[0,64]}})",
+            64);
+    std::string msg;
+    try {
+      ir::build_ir_from_hf(d);
+    } catch (const std::exception& e) {
+      msg = e.what();
+    }
+    check(msg.find("FP8") != std::string::npos && msg.find("not implemented") != std::string::npos,
+          "FP8 safetensors rejected with an explicit not-implemented error");
+  }
+  {
+    const std::string d = hf_dir("v019_awq");
+    st_file(d, "model.safetensors",
+            R"({"model.layers.0.self_attn.qweight":{"dtype":"F32","shape":[2],)"
+            R"("data_offsets":[0,8]}})",
+            8);
+    std::string msg;
+    try {
+      ir::build_ir_from_hf(d);
+    } catch (const std::exception& e) {
+      msg = e.what();
+    }
+    check(msg.find("AWQ/GPTQ") != std::string::npos && msg.find("FP8") == std::string::npos,
+          "AWQ/GPTQ message no longer advertises FP8");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -416,11 +647,17 @@ int main() {
   test_gguf_nested_arrays(dir.string());
   test_safetensors(dir.string());
   test_ir_geometry();
+  // v0.1.9 external audit (loader group)
+  test_gguf_string_array_dos(dir.string());
+  test_multishard_overlap(dir.string());
+  test_shard_path_escape(dir.string());
+  test_n_elements_overflow();
+  test_fp8_message(dir.string());
   if (g_failures != 0) {
     std::fprintf(stderr, "test_loader_bounds: %d/%d checks FAILED\n", g_failures, g_checks);
     return 1;
   }
-  std::printf("test_loader_bounds: %d checks PASS (malformed GGUF/safetensors rejected)\n",
-              g_checks);
+  std::printf("test_loader_bounds: %d checks PASS (malformed GGUF/safetensors rejected, "
+              "split-shard models accepted)\n", g_checks);
   return 0;
 }

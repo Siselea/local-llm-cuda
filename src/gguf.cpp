@@ -67,14 +67,21 @@ class Reader {
   uint64_t size_ = 0;
 };
 
-Value read_value(Reader& r, uint32_t vtype, bool capture, int depth);
+Value read_value(Reader& r, uint32_t vtype, bool capture, int depth, uint64_t max_strings);
 
 // Nested metadata arrays are attacker-controlled recursion: bound the depth the same
 // way the JSON parser bounds nesting (v0.1.6).  Real GGUFs nest at most a couple of
 // levels (per-layer arrays of arrays).
 constexpr int kMaxArrayDepth = 16;
 
-Value read_array(Reader& r, bool capture, int depth) {
+// #3: captured string arrays (tokenizer tokens/merges) are bounded before any allocation:
+// every entry costs a std::string header plus payload, so a tiny file declaring a huge
+// array used to make reserve() allocate GBs before the first EOF.  Real tokenizers stay
+// far below these caps (tokens are bounded by the vocabulary, merges by the BPE table).
+constexpr uint64_t kMaxCapturedTokens = 4ull << 20;   // tokenizer.ggml.tokens
+constexpr uint64_t kMaxCapturedStrings = 8ull << 20;  // tokenizer.ggml.merges / others
+
+Value read_array(Reader& r, bool capture, int depth, uint64_t max_strings) {
   Value v;
   v.kind = Value::Kind::ARRAY;
   if (depth > kMaxArrayDepth)
@@ -91,9 +98,11 @@ Value read_array(Reader& r, bool capture, int depth) {
   const bool numeric = (et <= 7) || (et >= 10 && et <= 12);
   const bool auto_capture = numeric && v.array_len <= 4096;
   auto take_bytes = [&](uint64_t bytes) {
-    // #18: an array length is only bounded by a constant so far; also require the
-    // payload to fit in the file before materialising it (1e8 u64 = 800 MB otherwise).
-    if (bytes > r.size()) throw std::runtime_error("array payload larger than file");
+    // #18/#3: an array length is only bounded by a constant so far; also require the
+    // payload to fit in the *remaining* file bytes before materialising it (1e8 u64 =
+    // 800 MB otherwise).
+    const uint64_t remaining = r.size() > r.tell() ? r.size() - r.tell() : 0;
+    if (bytes > remaining) throw std::runtime_error("array payload larger than file");
     if (capture || auto_capture) {
       v.raw.resize(static_cast<size_t>(bytes));
       if (bytes) r.read_raw(v.raw.data(), static_cast<size_t>(bytes));
@@ -123,6 +132,17 @@ Value read_array(Reader& r, bool capture, int depth) {
       break;
     case ValueType::STRING:
       if (capture) {
+        // #3: every string needs at least its 8-byte length prefix, so the file size is a
+        // hard upper bound on the entry count; the tokenizer caps bound it further.  Only
+        // after both checks is it safe to reserve().
+        const uint64_t remaining = r.size() > r.tell() ? r.size() - r.tell() : 0;
+        const uint64_t by_file = remaining / 8;
+        const uint64_t limit = by_file < max_strings ? by_file : max_strings;
+        if (v.array_len > limit)
+          throw std::runtime_error(
+              "string array length " + std::to_string(v.array_len) +
+              " exceeds the allowed limit (" + std::to_string(limit) +
+              ": remaining file bytes / tokenizer cap)");
         v.strs.reserve(static_cast<size_t>(v.array_len));
         for (uint64_t i = 0; i < v.array_len; ++i) v.strs.push_back(r.str());
       } else {
@@ -131,7 +151,7 @@ Value read_array(Reader& r, bool capture, int depth) {
       break;
     case ValueType::ARRAY:
       for (uint64_t i = 0; i < v.array_len; ++i)
-        read_array(r, /*capture=*/false, depth + 1);
+        read_array(r, /*capture=*/false, depth + 1, max_strings);
       break;
     default:
       throw std::runtime_error("bad array element type");
@@ -139,7 +159,8 @@ Value read_array(Reader& r, bool capture, int depth) {
   return v;
 }
 
-Value read_value(Reader& r, uint32_t vtype, bool capture, int depth) {
+Value read_value(Reader& r, uint32_t vtype, bool capture, int depth,
+                 uint64_t max_strings) {
   Value v;
   switch (static_cast<ValueType>(vtype)) {
     case ValueType::UINT8: v.kind = Value::Kind::INT; v.i = r.get<uint8_t>(); break;
@@ -151,7 +172,7 @@ Value read_value(Reader& r, uint32_t vtype, bool capture, int depth) {
     case ValueType::FLOAT32: v.kind = Value::Kind::FLOAT; v.f = r.get<float>(); break;
     case ValueType::BOOL: v.kind = Value::Kind::BOOL; v.b = r.get<uint8_t>() != 0; break;
     case ValueType::STRING: v.kind = Value::Kind::STRING; v.s = r.str(); break;
-    case ValueType::ARRAY: return read_array(r, capture, depth + 1);
+    case ValueType::ARRAY: return read_array(r, capture, depth + 1, max_strings);
     case ValueType::UINT64: v.kind = Value::Kind::INT; v.i = static_cast<int64_t>(r.get<uint64_t>()); break;
     case ValueType::INT64: v.kind = Value::Kind::INT; v.i = r.get<int64_t>(); break;
     case ValueType::FLOAT64: v.kind = Value::Kind::FLOAT; v.f = r.get<double>(); break;
@@ -289,7 +310,11 @@ Model read(const std::string& path, const std::vector<std::string>& capture_keys
     uint32_t vtype = r.get<uint32_t>();
     const bool want_capture =
         !capture.empty() && std::binary_search(capture.begin(), capture.end(), key);
-    m.kv.emplace(std::move(key), read_value(r, vtype, want_capture, /*depth=*/0));
+    // #3: realistic per-key caps so a hostile header cannot ask for billions of strings.
+    const uint64_t max_strings =
+        key == "tokenizer.ggml.tokens" ? kMaxCapturedTokens : kMaxCapturedStrings;
+    m.kv.emplace(std::move(key), read_value(r, vtype, want_capture, /*depth=*/0,
+                                             want_capture ? max_strings : 0));
   }
 
   m.tensors.reserve(static_cast<size_t>(m.n_tensors));

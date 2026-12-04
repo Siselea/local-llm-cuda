@@ -1,5 +1,6 @@
 #include "engine/st.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -57,11 +58,54 @@ const jsonp::Value& need(const jsonp::Value& obj, const char* key, const std::st
   return *v;
 }
 
+// #4: a shard path comes from the model's index.json and must stay inside the model
+// directory.  Compare canonical paths component by component (a string prefix test would
+// accept "models-evil" for "models", and Windows paths are case-insensitive).
+bool same_component(const std::filesystem::path& a, const std::filesystem::path& b) {
+  std::string x = a.generic_string();
+  std::string y = b.generic_string();
+#ifdef _WIN32
+  auto lower = [](std::string v) {
+    for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return v;
+  };
+  x = lower(x);
+  y = lower(y);
+#endif
+  return x == y;
+}
+
+bool path_within(const std::filesystem::path& base, const std::filesystem::path& candidate) {
+  auto bi = base.begin();
+  auto ci = candidate.begin();
+  for (; bi != base.end(); ++bi, ++ci) {
+    if (ci == candidate.end() || !same_component(*bi, *ci)) return false;
+  }
+  return true;
+}
+
+std::string resolve_shard_path(const std::string& dir, const std::string& shard) {
+  namespace fs = std::filesystem;
+  const fs::path raw(shard);
+  if (raw.is_absolute() || raw.has_root_name() || raw.has_root_directory())
+    throw std::runtime_error("shard path must be relative to the model directory: " + shard);
+  std::error_code ec;
+  const fs::path base = fs::weakly_canonical(fs::path(dir), ec);
+  if (ec)
+    throw std::runtime_error("cannot canonicalise model directory " + dir + ": " + ec.message());
+  const fs::path cand = fs::weakly_canonical(base / raw, ec);
+  if (ec) throw std::runtime_error("bad shard path " + shard + ": " + ec.message());
+  if (!path_within(base, cand))
+    throw std::runtime_error("shard path escapes the model directory: " + shard);
+  return cand.string();
+}
+
 }  // namespace
 
 uint64_t Tensor::n_elements() const {
+  // #6: defensive overflow check (read_file already validates shape x dtype).
   uint64_t n = 1;
-  for (auto d : shape) n *= d;
+  for (auto d : shape) n = checked_mul(n, d, "shape");
   return n;
 }
 
@@ -119,6 +163,20 @@ std::map<std::string, Tensor> read_file(const std::string& path) {
       throw std::runtime_error(name + ": data exceeds file size");
     out.emplace(name, std::move(t));
   }
+
+  // #2: a single shard must not describe two tensors over the same byte range.  The
+  // IR-level check cannot judge this on its own because split models store each tensor's
+  // offset relative to its own shard; this per-file check is the accurate one.
+  std::vector<std::pair<uint64_t, std::pair<uint64_t, std::string>>> spans;
+  spans.reserve(out.size());
+  for (const auto& [n, t] : out)
+    spans.push_back({t.data_start + t.begin, {t.data_start + t.end, n}});
+  std::sort(spans.begin(), spans.end());
+  for (size_t i = 1; i < spans.size(); ++i) {
+    if (spans[i].first < spans[i - 1].second.first)
+      throw std::runtime_error(path + ": tensor overlap: " + spans[i - 1].second.second +
+                               " > " + spans[i].second.second);
+  }
   return out;
 }
 
@@ -133,7 +191,7 @@ Shards load_dir(const std::string& dir) {
       throw std::runtime_error(index.string() + ": missing weight_map");
     std::map<std::string, std::map<std::string, Tensor>> cache;
     for (const auto& [name, shard] : wm->obj) {
-      const std::string sfile = (fs::path(dir) / shard.str).string();
+      const std::string sfile = resolve_shard_path(dir, shard.str);
       if (!cache.count(sfile)) {
         cache[sfile] = read_file(sfile);
         out.total_bytes += file_size(sfile);

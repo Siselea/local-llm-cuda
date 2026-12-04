@@ -32,6 +32,10 @@ struct TensorDesc {
   int layer = -1;
   uint64_t file_offset = 0;
   uint64_t nbytes = 0;
+  // Source container file (safetensors shard); empty for GGUF, where all offsets live in
+  // the single model file.  Needed because shard offsets are only comparable within one
+  // file (#2: split models were falsely reported as overlapping).
+  std::string file;
   uint64_t n_elements = 0;
   QuantDesc quant;
 };
