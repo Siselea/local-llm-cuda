@@ -7,7 +7,7 @@ exemption, --require-auth-for-loopback, and the no-key backward-compatible path.
 Also asserts the startup log prints only "API key enabled (N chars)" (never the key).
 
 Usage:
-  MODEL_DIR=D:/p0/models python tools/serve_api_key_probe.py [--binary build/engine.exe]
+  MODEL_DIR=<models dir> python tools/serve_api_key_probe.py [--binary build/engine.exe]
 Writes build/logs/api_key_probe.json.
 """
 from __future__ import annotations
@@ -28,7 +28,10 @@ RESULTS = []
 
 
 def model_path():
-    return str(Path(os.environ.get("MODEL_DIR") or "D:/p0/models") / MODEL)
+    base = os.environ.get("MODEL_DIR", "")
+    if not base:
+        raise SystemExit("set MODEL_DIR to your models directory")
+    return str(Path(base) / MODEL)
 
 
 def lan_ip():
