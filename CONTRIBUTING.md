@@ -74,6 +74,14 @@ bash tools/webui_e2e.py ...       # 真实浏览器（可选）
 `tests/test_serve_guard.cpp` 的 repeat-guard 单测已包含在 `verify.sh` 中（构建后自动执行）。
 PR 描述里贴出五条命令的结果摘要（PASS/FAIL 行），不要只写“本地跑过了”。
 
+发版额外检查（tag 前）：
+
+- **README 不写死版本号**（只链 Releases）；若某处必须写版本，必须放进 tag commit。
+- 发布门禁在**某个已验证 commit** 上跑全绿后，若 tag 指向其后的 docs-only commit，
+  Release notes 必须写明"门禁 commit = X，tag commit = Y，`git diff` 仅文档差异"。
+- 用 CI 相同 pattern 本地扫描私有路径：`tools/check_clean_build.sh` 的 `0/6 private paths`
+  步骤（5 秒，失败立即中止）。
+
 ## 3. 代码风格
 
 - **C++17**，无第三方 C++ 依赖（不引入新的 header-only 库/构建系统）。

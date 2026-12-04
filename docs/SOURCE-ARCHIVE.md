@@ -38,6 +38,10 @@ python tools/make_source_archive.py --out D:/x.zip
 
 ## 4. 验收（发布前必做）
 
+0. **tag 与文档一致性**：tag commit 必须包含本次版本的 README/文档更新；若 README
+   含版本号，版本号更新必须在该 tag commit 内。当前 README **不写死版本号**（只链
+   Releases），因此只需确认 tag 之后的文档 commit 不改变发布内容（`git diff <tag>..HEAD`
+   只允许 docs 差异，并在 Release notes 说明门禁验证的 commit）。
 1. 在**空目录**解包生成的 zip；
 2. 按 README 的快速开始实跑一次 `bash build.sh`；
 3. 确认产物可运行（`engine.exe --help`）；
