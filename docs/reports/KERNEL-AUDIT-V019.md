@@ -43,7 +43,7 @@ Q8_0/Q4_0 的量化块是**每 32 维一块**。上面的映射只在 `32 % EL =
 - qwen2.5-0.5b：head_dim=64，EL=2，32%2==0 ⇒ 安全。
 - **gemma4 家族**：`tools/gemma4_ref.py` 读取 per-layer `attention.key_length` /
   `attention.key_length_swa`；外部审计指出其 sliding-window 层 head_dim=96
-  （本机 `D:/p0/models` 当前没有 gemma4 checkpoint，无法本地复跑确认）。若用户对
+  （本机 `${MODEL_DIR}` 下当前没有 gemma4 checkpoint，无法本地复跑确认）。若用户对
   gemma4 开启 `--kv-type q8_0|q4_0`，D=96/160/192/224 的层会进入缺陷路径 ⇒
   **必须修**（本修复覆盖）。
 - 另外 `head_topk`/`head_dim` 泛化后任何自定义模型都可能出现这些 head_dim。
