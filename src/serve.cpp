@@ -1072,10 +1072,16 @@ void handle_props(const ServerState& st, http::Conn& conn) {
   // llama.cpp /props aliases used by its webui.
   w.key("model_alias");
   w.str(st.model_name);
+  w.key("model");
+  w.str(st.model_name);
+  w.key("webui");
+  w.str(st.opts.webui.empty() ? "ours" : st.opts.webui);
   w.key("modalities");
   w.begin_arr();
   w.end_arr();
   w.key("n_ctx");
+  w.integer(st.ctx);
+  w.key("n_ctx_actual");
   w.integer(st.ctx);
   // Requested vs actual context length (task: arbitrary ctx input must be observable).
   // n_ctx above stays the llama.cpp-compatible "actual" value; these aliases make the
@@ -1196,6 +1202,10 @@ void handle_props(const ServerState& st, http::Conn& conn) {
   w.key("alloc_failed");
   w.boolean(st.pc.alloc_failed);
   w.end_obj();
+  w.key("supports_stream_usage");
+  w.boolean(true);  // final SSE chunk carries usage {prompt_tokens, completion_tokens} + timings
+  w.key("timings_available");
+  w.boolean(true);  // non-stream body and the final stream chunk carry timings
   w.key("no_limit_tokens");
   w.integer(st.no_limit_tokens);
   w.key("think_budget");
@@ -2118,38 +2128,103 @@ std::string read_file_bytes(const std::string& path) {
   return out;
 }
 
-// llama.cpp's official single-file webui (MIT) is shipped next to the exe as
-// webui/index.html: a static file instead of a multi-megabyte string in the
-// binary.  If it is not there, the small page compiled into engine.exe is used,
-// so `engine serve` never serves a blank tab.  ENGINE_WEBUI_FILE overrides the
-// path (tests / custom builds).
-const std::string& webui_html() {
-  static std::string html;
-  static bool loaded = false;
-  if (loaded) return html;
-  loaded = true;
+// Chat UI selection (task 2026-12-05: replace the llama.cpp webui with our own).
+//
+// Priority:
+//   1. webui/app.html     - our UI (default --webui ours)
+//   2. webui/index.html   - llama.cpp single-file webui (--webui llama, legacy installs)
+//   3. kIndexHtml         - minimal page compiled into engine.exe (always available)
+//
+// The UI file is loaded once at startup so the log says exactly which one is served.
+// ENGINE_WEBUI_FILE overrides the file path for tests/custom builds (except for an
+// explicit --webui builtin).  Missing files fall back to the built-in page with a WARN
+// so `engine serve` never serves a blank tab.
+struct WebuiSelection {
+  std::string html;   // empty => use kIndexHtml
+  std::string label;  // "app.html (ours)" / "index.html (llama.cpp)" / "built-in minimal"
+  std::string file;
+};
+
+WebuiSelection& webui_selection() {
+  static WebuiSelection sel;
+  return sel;
+}
+
+// Read webui/<name> from the exe dir, its parent (repo root) or the cwd.
+std::string webui_read_file(const std::string& name, std::string* found_path) {
   std::vector<std::string> candidates;
-  if (const char* env = std::getenv("ENGINE_WEBUI_FILE"); env != nullptr && *env != '\0')
-    candidates.push_back(env);
   const std::string dir = module_dir();
   if (!dir.empty()) {
-    candidates.push_back(dir + "/webui/index.html");
-    candidates.push_back(dir + "/../webui/index.html");
+    candidates.push_back(dir + "/webui/" + name);
+    candidates.push_back(dir + "/../webui/" + name);
   }
-  candidates.push_back("webui/index.html");
+  candidates.push_back("webui/" + name);
   for (const std::string& path : candidates) {
-    html = read_file_bytes(path);
-    if (!html.empty()) {
-      std::printf("[serve] webui      : %s (%zu bytes, llama.cpp webui)\n", path.c_str(),
-                  html.size());
-      std::fflush(stdout);
-      return html;
+    std::string body = read_file_bytes(path);
+    if (!body.empty()) {
+      if (found_path) *found_path = path;
+      return body;
     }
   }
-  std::printf("[serve] webui      : built-in minimal page (webui/index.html not found)\n");
-  std::fflush(stdout);
-  return html;
+  return std::string();
 }
+
+void init_webui(const std::string& requested_mode) {
+  WebuiSelection& sel = webui_selection();
+  if (!sel.label.empty()) return;  // startup retries reuse the same process
+
+  std::string mode = requested_mode.empty() ? "ours" : requested_mode;
+  if (mode != "ours" && mode != "llama" && mode != "builtin") {
+    std::fprintf(stderr,
+                 "[serve] WARN: unknown --webui '%s' (expected ours|llama|builtin); using ours\n",
+                 mode.c_str());
+    mode = "ours";
+  }
+
+  const char* override_path = std::getenv("ENGINE_WEBUI_FILE");
+  if (override_path != nullptr && *override_path != '\0' && mode != "builtin") {
+    sel.html = read_file_bytes(override_path);
+    if (!sel.html.empty()) {
+      sel.label = "custom file (ENGINE_WEBUI_FILE)";
+      sel.file = override_path;
+      std::printf("[serve] webui      : %s [%s, %zu bytes]\n", sel.label.c_str(),
+                  sel.file.c_str(), sel.html.size());
+      std::fflush(stdout);
+      return;
+    }
+    std::fprintf(stderr,
+                 "[serve] WARN: ENGINE_WEBUI_FILE '%s' is not readable; ignoring\n",
+                 override_path);
+  }
+
+  if (mode == "builtin") {
+    sel.label = "built-in minimal";
+  } else if (mode == "ours") {
+    sel.html = webui_read_file("app.html", &sel.file);
+    if (!sel.html.empty()) {
+      sel.label = "app.html (ours)";
+    } else {
+      std::fprintf(stderr,
+                   "[serve] WARN: webui/app.html not found; serving the built-in minimal page\n");
+      sel.label = "built-in minimal";
+    }
+  } else {  // llama
+    sel.html = webui_read_file("index.html", &sel.file);
+    if (!sel.html.empty()) {
+      sel.label = "index.html (llama.cpp)";
+    } else {
+      std::fprintf(stderr,
+                   "[serve] WARN: webui/index.html not found; serving the built-in minimal page\n");
+      sel.label = "built-in minimal";
+    }
+  }
+  std::printf("[serve] webui      : %s", sel.label.c_str());
+  if (!sel.file.empty()) std::printf(" [%s, %zu bytes]", sel.file.c_str(), sel.html.size());
+  std::printf("\n");
+  std::fflush(stdout);
+}
+
+const std::string& webui_html() { return webui_selection().html; }
 
 void handle_index(http::Conn& conn) {
   const std::string& webui = webui_html();
@@ -2158,7 +2233,6 @@ void handle_index(http::Conn& conn) {
             {{"Cache-Control", "no-store, max-age=0"}});
 }
 
-// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // API-key authentication (v0.1.9 audit #2).  Loopback stays exempt so the local
 // browser/launcher keep working without configuration; LAN clients need the key.
@@ -2622,6 +2696,8 @@ int run(Options& opts) {
       }
     }
   }
+
+  init_webui(opts.webui);
 
   // API-key status (audit v0.1.9 #2): say whether auth is on, never print the secret.
   if (!opts.api_key.empty()) {

@@ -424,6 +424,10 @@ const OptionDef kDefs[] = {
      "require-auth-for-loopback", false, false, Type::Bool, "false", 0, 0,
      "serve: also require the API key for loopback clients (health/monitor endpoints "
      "stay public)"},
+    {"serve_webui", "ENGINE_WEBUI", "webui", true, false, Type::String, "ours", 0, 0,
+     "serve: chat UI served at /: ours = webui/app.html (default), llama = "
+     "webui/index.html (llama.cpp), builtin = the minimal page compiled into engine.exe. "
+     "Missing files fall back to builtin with a WARN"},
     {"serve_ctx", "ENGINE_SERVE_CTX", "serve-ctx", true, false, Type::Int, "0",
      0, 1 << 20,
      "context size used by `engine serve`; 0 = --ctx when given, else 4096 (KV is "

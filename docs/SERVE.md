@@ -41,10 +41,16 @@ prompt=N gen=M ... ms (prefill ..., decode ..., tok/s)`。
 循环、释放显存，然后打印 `[serve] stopped; VRAM released`。浏览器访问的页面右上角没有退出按钮；
 需要脚本化停机时 `POST /shutdown`（仅当绑定地址是回环时开放）。
 
-浏览器直接打开 `http://127.0.0.1:7030/` 即可聊天。页面优先使用 **llama.cpp 官方单文件
-webui**（MIT，放在 `build/webui/index.html`，`engine serve` 从 exe 同目录静态提供；与官方
-`llama.cpp - chat` 界面一致：多轮对话 / 流式 / 停止 / 深色浅色 / 移动端 / 会话存 IndexedDB）。
-`build/webui/index.html` 不存在时回退到编进 exe 的极简备用页（无 CDN、离线可用）。
+浏览器直接打开 `http://127.0.0.1:7030/` 即可聊天。UI 加载顺序（`--webui ours|llama|builtin`）：
+
+1. **`webui/app.html`（自研对话页，默认 `--webui ours`）**；
+2. `webui/index.html`（llama.cpp 官方单文件 webui，`--webui llama`；MIT，源码构建可用
+   `tools/fetch_webui.sh` 获取）；
+3. 编进 exe 的**极简备用页**（`--webui builtin`，无 CDN、离线可用；文件缺失时也会回退到这里
+   并打印 WARN）。
+
+启动日志会打印实际选择：`[serve] webui      : app.html (ours)` /
+`index.html (llama.cpp)` / `built-in minimal`。详见 §5.14。
 
 双击启动有两个入口：
 
@@ -555,3 +561,42 @@ curl -H "X-API-Key: <token>"             http://127.0.0.1:7030/v1/models
 
 > 仍属单线程产品设计的已知面：任何"不读响应"的客户端会占用服务 ≤10 s/连接；对 LAN 暴露时
 > 建议同时启用 §5.12 的 API key，并只在可信网络使用。
+
+### 5.14 自定义 UI 的加载顺序与 `--webui`（2026-12-05）
+
+用户要求用自研对话页替换 llama.cpp webui；serve 侧提供三档选择（配置面
+`--webui` / `ENGINE_WEBUI` / `serve_webui`，默认 **ours**）：
+
+| 值 | 服务内容 | 缺失时 |
+|---|---|---|
+| `ours`（默认） | `webui/app.html`（自研对话页） | 回退**内置极简页** + `[serve] WARN` |
+| `llama` | `webui/index.html`（llama.cpp 官方 UI） | 回退内置极简页 + WARN |
+| `builtin` | 编进 `engine.exe` 的极简页（`kIndexHtml`） | 不会缺失 |
+
+- 查找路径：exe 同目录 `webui/<file>`、其父目录（源码树 repo 根 `webui/<file>`）、cwd
+  `webui/<file>`；`ENGINE_WEBUI_FILE` 可覆盖文件路径（测试/自定义构建；`builtin` 模式忽略）。
+- **启动日志**始终打印实际选择（`[serve] webui      : app.html (ours)` 等），便于 UI/运维确认。
+- UI 依赖的 API 元数据（本次补齐/确认，均为**增量字段**，不破坏既有契约）：
+  - `/props`：`model`、`model_name`、`n_ctx`、`n_ctx_actual`、`n_ctx_requested`、
+    `default_generation_settings{n_predict,temperature,top_p,top_k,repeat_penalty}`、
+    `prefix_cache{...}`、`chat_template`、`tokenizer{...}`、`webui`、
+    `supports_stream_usage`/`timings_available`。
+  - SSE：**仅最终帧**带 `finish_reason` + `usage{prompt_tokens,completion_tokens,total_tokens}`
+    + `timings{prefill_ms,decode_ms,tokens_per_second,...}`；delta 帧保持轻量（无 usage/timings）。
+  - 非流式：响应体同时含 `finish_reason`、`usage`、`timings`。
+- 鉴权：`OPTIONS` 预检始终 204（即使启用 `--api-key`）；401 始终是 JSON error body
+  （`authentication_error`），不会返回空 body。
+- 停止生成：客户端 `AbortController` 断开（TCP RST/close）后，服务端写失败即走 abort 路径
+  （`finish_reason=aborted`），不会继续解码；e2e 见 §5.14.1。
+
+#### 5.14.1 验收（本地）
+
+```bash
+# 三档 UI（用临时占位 app.html/index.html 测优先级）
+ENGINE_BIN=build/engine.exe MODEL_DIR=<models> bash tools/verify_serve.sh   # 浏览器页断言已放宽为 200+text/html+<!doctype html>
+# --webui ours/llama/builtin 的实际内容与启动日志见 build/logs/webui-*.log
+```
+
+实测（2026-12-05，0.5B）：`ours` 返回 app.html 占位内容、日志 `app.html (ours)`；
+`--webui llama` 返回 index.html 占位、日志 `index.html (llama.cpp)`；`--webui builtin`
+返回内置页；app.html 缺失时回退 builtin 且有 WARN；`verify_serve.sh` 22/22 GREEN。

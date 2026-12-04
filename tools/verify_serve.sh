@@ -93,11 +93,15 @@ if printf '%s' "$R" | grep -q '"n_ctx"' && printf '%s' "$R" | grep -q '"tokenize
 else
   bad "GET /props" "$R"
 fi
-CODE=$(curl.exe -s -m 10 -o build/logs/serve_index.html -w '%{http_code}' "$BASE/")
-if [ "$CODE" = "200" ] && grep -qE "local chat|llama\.cpp|本地对话" build/logs/serve_index.html; then
-  ok "GET / browser chat UI"
+# The served UI is pluggable (--webui ours|llama|builtin), so assert the HTTP contract
+# only: 200 + text/html + an HTML document.  The specific page is covered by the serve
+# tests (app.html priority, --webui llama, --webui builtin).
+CODE=$(curl.exe -s -m 10 -o build/logs/serve_index.html -w '%{http_code}|%{content_type}' "$BASE/")
+if [ "${CODE%%|*}" = "200" ] && printf '%s' "${CODE#*|}" | grep -qi 'text/html' &&
+   grep -qi '<!doctype html' build/logs/serve_index.html; then
+  ok "GET / chat UI (200 text/html doctype)"
 else
-  bad "GET / browser chat UI (code=$CODE)"
+  bad "GET / chat UI (code/type=$CODE)"
 fi
 
 echo

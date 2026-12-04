@@ -568,6 +568,7 @@ void usage() {
                "               --pick N           use model #N from `engine models`\n"
                "               --open-browser     open the chat UI once the server is ready\n"
                "               --api-key <token>  require Bearer/X-API-Key from non-loopback clients\n"
+               "               --webui <ours|llama|builtin>  chat UI at / (default ours: webui/app.html)\n"
                "               --require-auth-for-loopback  also require it for loopback (health exempt)\n"
                "               --default-max-tokens / --default-temperature / --default-p\n"
                "               --default-top-k / --default-repeat-penalty\n");
@@ -1347,6 +1348,8 @@ int main(int argc, char** argv) {
       // API-key auth (audit v0.1.9 #2); empty = disabled (previous behaviour).
       o.api_key = cfg.get_string("serve_api_key");
       o.require_auth_for_loopback = cfg.get_bool("serve_require_auth_loopback");
+      // Chat UI selection (ours = webui/app.html, llama = webui/index.html, builtin).
+      o.webui = cfg.get_string("serve_webui");
       // `--ctx` accepts any positive integer, and a clamp may only happen when the KV
       // cache physically does not fit.  serve::run() therefore reports measured
       // infeasibility back as ctx_suggested (rc=4) or a load failure with positive ctx

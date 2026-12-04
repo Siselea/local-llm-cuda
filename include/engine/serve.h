@@ -37,6 +37,9 @@ struct Options {
   // require_auth_for_loopback is set.  /health and /healthz stay public.
   std::string api_key;
   bool require_auth_for_loopback = false;
+  // Chat UI served at "/": "ours" (webui/app.html, default), "llama"
+  // (webui/index.html), or "builtin" (the minimal page compiled into engine.exe).
+  std::string webui = "ours";
 };
 
 // True when a request from client_ip (dotted IPv4, no port) must present the API key.

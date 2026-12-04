@@ -6,9 +6,9 @@
 
 > **不想自己编译？** 从 [Releases 最新版](https://github.com/Siselea/local-llm-cuda/releases/latest)
 > 下载 Windows x64 zip（engine.exe + launcher.exe + 启动脚本 +
-> **官方 llama.cpp 聊天界面 `webui/index.html`（MIT）**，不含模型；**版本号以 Releases
-> 页/包名为准**，README 不再写死版本，避免发版后文档漂移）。
-> 从源码构建时可用 `bash tools/fetch_webui.sh` 获取。
+> **自研对话页 `webui/app.html`（默认 UI）**，不含模型；旧版 llama.cpp 官方 UI 仍可通过
+> `--webui llama` 切换）。**版本号以 Releases 页/包名为准**，README 不再写死版本，避免发版后
+> 文档漂移。源码构建的旧版 UI 可用 `bash tools/fetch_webui.sh` 获取。
 
 ## 截图
 
@@ -20,7 +20,7 @@
 
 *模型下拉：`[D:]`/`[U:]` 盘符 + 大小 + 类型；全盘扫描结果带缓存，后台刷新不阻塞界面。*
 
-![llama.cpp 官方聊天界面](docs/images/webui-chat.png)
+![对话页（图为旧版 llama.cpp UI；默认已切换为自研 UI）](docs/images/webui-chat.png)
 
 > **监听地址安全提示**：`engine serve` 默认只监听 `127.0.0.1`（仅本机可访问）。若改为 `--host 0.0.0.0`，
 > 同一局域网内设备可访问 API；请加 `--api-key <token>`（非 loopback 客户端需
@@ -28,7 +28,7 @@
 > `docs/SERVE.md` §5.12。API 没有内置的用户/权限体系，**不要直接暴露公网**；远程访问请放在
 > SSH 隧道/反向代理+鉴权之后。
 
-*`engine serve` 直接服务的 llama.cpp 官方 web UI（MIT）。Release zip 已内置；源码构建可用 `bash tools/fetch_webui.sh` 获取，未获取时使用内置极简页。*
+*`engine serve` 默认服务**自研对话页 `webui/app.html`**；`--webui llama` 可切回 llama.cpp 官方 UI（MIT，源码构建可用 `bash tools/fetch_webui.sh` 获取），`--webui builtin` 使用内置极简页。*
 
 
 
@@ -152,14 +152,15 @@ build/launcher.exe        # 或双击仓库根目录的 启动.bat
 - 首次启动会扫描**所有固定盘/移动盘**上的 `.gguf`（缓存位于 `build/engine-models-cache.json`，
   之后秒开；“重新扫描（后台）”按钮可强刷）。
 - 在模型下拉里选模型 → 「启动引擎」→ 「打开对话页」。
-- Release zip **已内置官方 llama.cpp 聊天界面**（`webui/index.html`，MIT）；从源码构建时
-  可先 fetch 官方前端（4.4MB，不随仓库提交）：
+- Release zip **已内置自研对话页**（`webui/app.html`，默认）；旧版 llama.cpp 官方前端仍可
+  通过 `--webui llama` 使用（源码构建时先 fetch，4.4MB，不随仓库提交）：
 
 ```bash
 bash tools/fetch_webui.sh     # 或 python tools/fetch_webui.py
 ```
 
-  （不 fetch 也能用：服务会提供一个内置的极简聊天页；zip 内始终使用官方页面。）
+  （什么都没获取也能用：`--webui builtin` / 默认 ours 缺 app.html 时，serve 会提供编进 exe 的
+  内置极简聊天页，并打印 WARN。）
 - 启动器会把日志写到 `build/launcher-engine.log`；停止/退出会清理子进程。
 
 ### 4. 命令行
@@ -180,7 +181,8 @@ bash tools/fetch_webui.sh     # 或 python tools/fetch_webui.py
 ./build/engine.exe serve <MODEL_DIR>/model.gguf
 ```
 
-浏览器打开 `http://127.0.0.1:7030/` 即为对话页。
+浏览器打开 `http://127.0.0.1:7030/` 即为对话页：默认是**自研 UI `webui/app.html`**，
+可用 `--webui llama|builtin` 切换（启动日志会打印实际使用的 UI）。
 
 常用参数：
 
@@ -328,9 +330,10 @@ GitHub Actions（`.github/workflows/`）：
 ## 许可与第三方
 
 - 本项目代码：**MIT License**，见 [`LICENSE`](LICENSE)（Copyright (c) 2026 Siselea）。
-- 聊天前端来自 **llama.cpp**（MIT，`ggml-org/llama.cpp` tag b6000）。源码树不提交该
-  bundle；**官方 Release zip 已内置 `webui/index.html` + `webui/LICENSE.llama.cpp.txt`**，
-  源码构建可用 `tools/fetch_webui.py` 下载。
+- **自研对话页 `webui/app.html`** 为默认聊天前端（默认 UI）。旧版聊天前端来自
+  **llama.cpp**（MIT，`ggml-org/llama.cpp` tag b6000），仍保留为 `--webui llama`；源码树不提交
+  该 bundle，Release zip 可内置 `webui/index.html` + `webui/LICENSE.llama.cpp.txt`，源码构建
+  可用 `tools/fetch_webui.py` 下载。
 - 运行时使用 **NVRTC / cuBLAS / cudart**（NVIDIA，用户自备）与 **ziglang**（MIT，构建工具）。
 - **不包含任何模型权重**；Qwen / DeepSeek / Gemma 等模型遵循各自许可证，详见
   [`THIRD-PARTY.md`](THIRD-PARTY.md)。
@@ -353,8 +356,8 @@ GPUs** (C++17 + CUDA, no MSVC/CUDA Toolkit/admin required: ziglang + NVRTC + pip
 - Quick start: `python -m pip install ziglang nvidia-cuda-nvrtc-cu12 nvidia-cublas-cu12
   nvidia-cuda-runtime-cu12` → `bash build.sh` → `build/launcher.exe` (or
   `./build/engine.exe serve <MODEL_DIR>/model.gguf --port 7030 --ctx 4096`),
-  then open `http://127.0.0.1:7030/`. The release zip bundles the official llama.cpp web UI;
-  source builds can fetch it with `bash tools/fetch_webui.sh`.
+  then open `http://127.0.0.1:7030/` (default UI is our `webui/app.html`; switch with
+  `--webui llama` for the legacy llama.cpp UI or `--webui builtin` for the minimal page).
 - MIT licensed code; third-party notices in [`THIRD-PARTY.md`](THIRD-PARTY.md).
 - Docs: [`docs/CONFIG.md`](docs/CONFIG.md), [`docs/SERVE.md`](docs/SERVE.md),
   [`docs/reports/INDEX.md`](docs/reports/INDEX.md).
