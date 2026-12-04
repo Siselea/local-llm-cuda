@@ -135,6 +135,8 @@ def main() -> int:
     ap.add_argument("--fast", action="store_true", help="skip the slow long-generation cases")
     ap.add_argument("--gpu-layers", default="-1",
                     help="-1 = all layers on GPU; 0 = CPU-only (HTTP-layer tests)")
+    ap.add_argument("--api-key", default="",
+                    help="start the server with this --api-key; adds loopback-exemption cases")
     args = ap.parse_args()
     port = args.port
     log_path = Path("build/logs/serve_edge_server.log")
@@ -142,7 +144,8 @@ def main() -> int:
     proc = subprocess.Popen(
         [args.binary, "serve", "--model", args.model, "--host", "127.0.0.1",
          "--port", str(port), "--ctx", str(args.ctx), "--gpu-layers", str(args.gpu_layers),
-         "--threads", str(args.threads), "--default-max-tokens", "1048576"],
+         "--threads", str(args.threads), "--default-max-tokens", "1048576",
+         *(["--api-key", args.api_key] if args.api_key else [])],
         stdout=log, stderr=subprocess.STDOUT)
     results = []
     try:
@@ -150,6 +153,18 @@ def main() -> int:
             print("SERVER FAILED TO START")
             return 2
         print("server ready")
+
+        if args.api_key:
+            # v0.1.9 audit #2: loopback stays exempt by default, /health always public.
+            r = http(port, "GET", "/health")
+            check(results, "K0a /health public with --api-key (no auth header)",
+                  r["status"] == 200, f"status={r['status']}")
+            r = http(port, "GET", "/v1/models")
+            check(results, "K0b loopback /v1/models exempt from API key",
+                  r["status"] == 200, f"status={r['status']}")
+            r = http(port, "GET", "/props")
+            check(results, "K0c loopback /props exempt from API key",
+                  r["status"] == 200, f"status={r['status']}")
 
         # ---------------- A. bad-request status codes ----------------
         r = http(port, "POST", "/v1/chat/completions", raw_body=b"{not json")

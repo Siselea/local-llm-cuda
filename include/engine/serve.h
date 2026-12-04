@@ -31,7 +31,18 @@ struct Options {
   double default_top_p = 0.95;
   int default_top_k = 40;
   double default_repetition_penalty = 1.0;
+  // API-key authentication (audit v0.1.9 #2).  Empty = disabled.  When set, requests
+  // from non-loopback clients must present "Authorization: Bearer <key>" or
+  // "X-API-Key: <key>"; loopback clients stay exempt unless
+  // require_auth_for_loopback is set.  /health and /healthz stay public.
+  std::string api_key;
+  bool require_auth_for_loopback = false;
 };
+
+// True when a request from client_ip (dotted IPv4, no port) must present the API key.
+// Pure decision helper so the policy can be unit-tested without sockets.
+bool api_key_required(const Options& opts, const std::string& client_ip,
+                      bool is_health_endpoint);
 
 // Blocking: loads the model, serves until Ctrl+C / Ctrl+Break / window close.
 // Returns:

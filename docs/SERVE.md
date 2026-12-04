@@ -484,8 +484,9 @@ hybrid 模型会打印明确 WARN。另：MTP 回滚快照用 SSM slot 0..k-1、
 
 ### 5.11 输入预算与 DoS 防御（2026-11-27，v0.1.8）
 
-默认 `--host 127.0.0.1` 只本机可达；**绑定 `--host 0.0.0.0` 会让局域网任意设备使用
-API（无鉴权）**，只应在可信网络使用，不要暴露公网。所有用户输入都有有界工作量：
+默认 `--host 127.0.0.1` 只本机可达；**绑定 `--host 0.0.0.0` 会让局域网设备使用 API**。
+从 v0.1.9 起可设置 `--api-key`（见 §5.12）做最小鉴权；未设置时仍与旧版行为一致（无鉴权），
+只应在可信网络使用，不要暴露公网。所有用户输入都有有界工作量：
 
 | 输入 | 预算 | 超限 |
 |---|---|---|
@@ -502,3 +503,41 @@ tokenizer 的 BPE merge 已从"每轮全量重扫"改为**符号链表 + (rank,l
 （O(n log n)，输出 id 不变）：20k CJK 字符编码从 92 s 降到 ~23 ms，1 MB 无空格文本在
 编码前即被字符预算拒绝（~20 ms）。回归测试：`tests/test_tokenizer_budget.cpp`、
 `tests/test_text_util.cpp`，HTTP 用例见 `tools/serve_edge_cases.py`（L1–L5）。
+
+### 5.12 对外暴露时的最小安全配置（API key，2026-12 新增）
+
+审计 v0.1.9 #2：`--host 0.0.0.0` 时所有 API 无身份认证。现在提供**最小可用**的 API key：
+
+```bash
+# 非 loopback 客户端必须带 token；本机 loopback 免鉴权（浏览器/launcher 不受影响）
+engine.exe serve <model> --host 0.0.0.0 --port 7030 --api-key <随机 token>
+# 或环境变量：
+ENGINE_API_KEY=<token> engine.exe serve <model> --host 0.0.0.0
+
+# 连 loopback 也强制鉴权（/health、/healthz 仍公开供监控/启动探测）
+engine.exe serve <model> --api-key <token> --require-auth-for-loopback
+```
+
+规则：
+
+| 来源 | 默认 | `--require-auth-for-loopback` |
+|---|---|---|
+| loopback（127.0.0.0/8、::1） | **免鉴权**（本机易用性） | 需要 key |
+| 非 loopback（LAN） | 需要 key | 需要 key |
+| `/health`、`/healthz` | 永远免鉴权 | 永远免鉴权 |
+| `OPTIONS`（CORS preflight） | 免鉴权 | 免鉴权 |
+
+客户端两种带 key 方式（任一）：
+
+```bash
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:7030/v1/models
+curl -H "X-API-Key: <token>"             http://127.0.0.1:7030/v1/models
+```
+
+- 缺失/错误 key：**401** + JSON `{"error":{"message":"unauthorized: missing or invalid
+  API key","type":"authentication_error","code":401}}`，并带 `WWW-Authenticate: Bearer`。
+- 启动日志只打印 `API key enabled (N chars)` / `API key disabled`，**不打印 key 本身**；
+  未设 key 且绑定非 loopback 地址时打印 WARNING。`--print-config` 也会隐藏已设置的 key。
+- 未设置 `--api-key` 时行为与旧版完全一致（向后兼容）。
+- 回归：`tests/test_serve_auth.cpp`（策略单测）、`tools/serve_api_key_probe.py`（真实
+  HTTP 矩阵：loopback/LAN × 无 key/错 key/正确 key + health 豁免 + require-loopback）。

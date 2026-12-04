@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -2158,17 +2159,63 @@ void handle_index(http::Conn& conn) {
 }
 
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// API-key authentication (v0.1.9 audit #2).  Loopback stays exempt so the local
+// browser/launcher keep working without configuration; LAN clients need the key.
+// ---------------------------------------------------------------------------
+std::string peer_ip(const std::string& client) {
+  const size_t colon = client.rfind(':');
+  return colon == std::string::npos ? client : client.substr(0, colon);
+}
+
+bool is_loopback_ip(const std::string& ip) {
+  return ip.rfind("127.", 0) == 0 || ip == "::1" || ip == "localhost";
+}
+
+std::string trim_copy(const std::string& v) {
+  size_t b = 0, e = v.size();
+  while (b < e && (v[b] == ' ' || v[b] == '\t')) ++b;
+  while (e > b && (v[e - 1] == ' ' || v[e - 1] == '\t' || v[e - 1] == '\r' ||
+                   v[e - 1] == '\n'))
+    --e;
+  return v.substr(b, e - b);
+}
+
+// Bearer token from Authorization, else X-API-Key.
+std::string presented_api_key(const http::Request& req) {
+  const std::string auth = req.header("authorization");
+  if (auth.size() > 7) {
+    std::string scheme = auth.substr(0, 7);
+    for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (scheme == "bearer ") return trim_copy(auth.substr(7));
+  }
+  return trim_copy(req.header("x-api-key"));
+}
+
 void route(ServerState& st, const http::Request& req, http::Conn& conn) {
   const bool post = req.method == "POST";
   const bool get = req.method == "GET" || req.method == "HEAD";
   const std::string& path = req.path;
 
   if (req.method == "OPTIONS") {
+    // CORS preflight must not require the API key (browsers never send it here).
     conn.send(204, "text/plain", "",
               {{"Access-Control-Allow-Methods", "GET, POST, OPTIONS"},
-               {"Access-Control-Allow-Headers", "Content-Type, Authorization"},
+               {"Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key"},
                {"Access-Control-Max-Age", "86400"}});
     return;
+  }
+  {
+    const bool is_health = get && (path == "/health" || path == "/healthz");
+    const std::string client_ip = peer_ip(req.client);
+    if (api_key_required(st.opts, client_ip, is_health) &&
+        presented_api_key(req) != st.opts.api_key) {
+      const std::string body =
+          "{\"error\":{\"message\":\"unauthorized: missing or invalid API key\","
+          "\"type\":\"authentication_error\",\"code\":401}}";
+      conn.send(401, "application/json", body, {{"WWW-Authenticate", "Bearer"}});
+      return;
+    }
   }
   if (get && (path == "/health" || path == "/healthz")) return handle_health(st, conn);
   if (get && path == "/v1/models") return handle_models(st, conn);
@@ -2222,6 +2269,12 @@ runner::Container detect_container(const std::string& path) {
 }
 
 }  // namespace
+
+bool api_key_required(const Options& opts, const std::string& client_ip,
+                      bool is_health_endpoint) {
+  if (opts.api_key.empty() || is_health_endpoint) return false;
+  return !is_loopback_ip(client_ip) || opts.require_auth_for_loopback;
+}
 
 int run(Options& opts) {
   ServerState st;
@@ -2568,6 +2621,28 @@ int run(Options& opts) {
                      e.what());
       }
     }
+  }
+
+  // API-key status (audit v0.1.9 #2): say whether auth is on, never print the secret.
+  if (!opts.api_key.empty()) {
+    std::fprintf(stderr,
+                 "[serve] API key enabled (%zu chars): non-loopback clients must send "
+                 "Authorization: Bearer <key> or X-API-Key\n",
+                 opts.api_key.size());
+    if (opts.require_auth_for_loopback)
+      std::fprintf(stderr,
+                   "[serve] API key also required for loopback (health endpoints exempt)\n");
+  } else {
+    std::fprintf(stderr, "[serve] API key disabled\n");
+  }
+  {
+    const bool non_loopback_bind = !(opts.host.empty() || opts.host == "127.0.0.1" ||
+                                     opts.host == "localhost" || opts.host == "::1");
+    if (non_loopback_bind && opts.api_key.empty())
+      std::fprintf(stderr,
+                   "[serve] WARNING: listening on %s without --api-key; network clients are "
+                   "unauthenticated (docs/SERVE.md section 5.12)\n",
+                   opts.host.c_str());
   }
 
   http::Server server(opts.host, opts.port);

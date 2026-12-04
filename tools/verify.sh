@@ -133,6 +133,9 @@ else echo "missing build/test_gguf.exe"; fail=1; fi
 if [ -x ./build/test_serve_guard.exe ]; then
   ./build/test_serve_guard.exe || fail=1
 else echo "missing build/test_serve_guard.exe"; fail=1; fi
+if [ -x ./build/test_serve_auth.exe ]; then
+  ./build/test_serve_auth.exe || fail=1
+else echo "missing build/test_serve_auth.exe"; fail=1; fi
 if [ -x ./build/test_fp16.exe ]; then ./build/test_fp16.exe || fail=1; else
   echo "missing build/test_fp16.exe"; fail=1; fi
 if [ -x ./build/test_loader_bounds.exe ]; then ./build/test_loader_bounds.exe || fail=1; else

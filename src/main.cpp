@@ -567,6 +567,8 @@ void usage() {
                "               --model auto       pick the largest model found by the scan\n"
                "               --pick N           use model #N from `engine models`\n"
                "               --open-browser     open the chat UI once the server is ready\n"
+               "               --api-key <token>  require Bearer/X-API-Key from non-loopback clients\n"
+               "               --require-auth-for-loopback  also require it for loopback (health exempt)\n"
                "               --default-max-tokens / --default-temperature / --default-p\n"
                "               --default-top-k / --default-repeat-penalty\n");
 }
@@ -1342,6 +1344,9 @@ int main(int argc, char** argv) {
       o.default_top_p = cfg.get_double("default_top_p");
       o.default_top_k = static_cast<int>(cfg.get_int("default_top_k"));
       o.default_repetition_penalty = cfg.get_double("default_repeat_penalty");
+      // API-key auth (audit v0.1.9 #2); empty = disabled (previous behaviour).
+      o.api_key = cfg.get_string("serve_api_key");
+      o.require_auth_for_loopback = cfg.get_bool("serve_require_auth_loopback");
       // `--ctx` accepts any positive integer, and a clamp may only happen when the KV
       // cache physically does not fit.  serve::run() therefore reports measured
       // infeasibility back as ctx_suggested (rc=4) or a load failure with positive ctx

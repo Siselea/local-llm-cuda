@@ -415,6 +415,15 @@ const OptionDef kDefs[] = {
      0, 0, "HTTP bind address for `engine serve` (127.0.0.1 = local only, 0.0.0.0 = LAN)"},
     {"serve_port", "ENGINE_SERVE_PORT", "port", true, false, Type::Int, "7030",
      1, 65535, "HTTP port for `engine serve` (OpenAI + llama.cpp compatible API)"},
+    {"serve_api_key", "ENGINE_API_KEY", "api-key", true, false, Type::String, "",
+     0, 0,
+     "serve: require this token from non-loopback clients via 'Authorization: Bearer' or "
+     "'X-API-Key' (loopback is exempt unless --require-auth-for-loopback; /health stays "
+     "public). Empty = disabled; the value is never printed by --print-config"},
+    {"serve_require_auth_loopback", "ENGINE_REQUIRE_AUTH_LOOPBACK",
+     "require-auth-for-loopback", false, false, Type::Bool, "false", 0, 0,
+     "serve: also require the API key for loopback clients (health/monitor endpoints "
+     "stay public)"},
     {"serve_ctx", "ENGINE_SERVE_CTX", "serve-ctx", true, false, Type::Int, "0",
      0, 1 << 20,
      "context size used by `engine serve`; 0 = --ctx when given, else 4096 (KV is "
@@ -1039,6 +1048,8 @@ void Config::print_effective(FILE* f) const {
     const auto& it = items_.at(d.key);
     std::string val = it.raw;
     if (it.type == Type::Bool) val = it.b ? "true" : "false";
+    // Never echo a configured secret (audit v0.1.9 #2).
+    if (d.key == "serve_api_key" && !val.empty()) val = "(set; hidden)";
     std::fprintf(f, "  %-*s = %-22s [%s]  %s\n", static_cast<int>(w), d.key, val.c_str(),
                  source_name(it.src), d.help);
   }
