@@ -905,6 +905,9 @@ static inline int kv_nb_of(int D) { return (D + 31) / 32; }
 
 bool DenseRunner::kv_quant_ok() const {
   // attn_tiled: D % 32 == 0, D / 32 <= 8, GQA group divides the head count.
+  // The kernels' quantized-KV lane mapping handles head_dim where D/32 does not divide 32
+  // (96/160/192/224) by decoding per element (KERNEL-AUDIT-V019 #1), so the only shape
+  // requirement is a whole number of 32-value quant blocks.
   if (ir_.attn.variant == "mla") return false;
   if (head_dim_ <= 0 || head_dim_ > 256 || (head_dim_ % 32) != 0) return false;
   if (n_kv_ <= 0 || n_head_ <= 0 || (n_head_ % n_kv_) != 0) return false;

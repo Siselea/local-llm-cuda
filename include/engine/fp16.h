@@ -62,8 +62,9 @@ inline float half_to_float(uint16_t h) {
 }
 
 // IEEE-754 binary32 -> binary16 bit pattern, round-to-nearest-even with subnormal
-// support (what cvt.rn.f16.f32 does).  Used by tests (and available to host callers);
-// the device prefill path has its own historical helper for compatibility.
+// support (what cvt.rn.f16.f32 does).  Used by tests and host callers; the device copy
+// lives in kDeviceSrc below (audit #5: kernels used to have an incorrect private copy
+// that flushed subnormals to zero).
 inline uint16_t float_to_half_bits(float f) {
   uint32_t x;
   std::memcpy(&x, &f, 4);
@@ -120,6 +121,39 @@ __device__ __forceinline__ float half_to_float(unsigned short h) {
     bits = sign | ((exp + 112u) << 23) | (mant << 13);
   }
   return __uint_as_float(bits);
+}
+
+// binary32 -> binary16, round-to-nearest-even with subnormal support.  This is the
+// single device definition (was once copied -- incorrectly, subnormals flushed to zero
+// and the mantissa truncated -- into kernels.h; external audit #5 / KERNEL-AUDIT-V019).
+// Must stay bit-identical to the host float_to_half_bits above.
+__device__ __forceinline__ unsigned short float_to_half_bits(float f) {
+  const unsigned int x = __float_as_uint(f);
+  const unsigned short sign = (unsigned short)((x >> 16) & 0x8000u);
+  const int e32 = (int)((x >> 23) & 0xFFu);
+  const unsigned int mant32 = x & 0x7FFFFFu;
+  if (e32 == 0xFF) {  // inf / NaN
+    return (unsigned short)(sign | 0x7C00u | (mant32 ? 0x0200u : 0u));
+  }
+  int e = e32 - 127 + 15;
+  if (e >= 31) return (unsigned short)(sign | 0x7C00u);  // overflow -> inf
+  if (e <= 0) {
+    if (e < -10) return sign;  // rounds to zero
+    // Subnormal result: shift the (1.)mantissa right by the missing exponent with
+    // round-to-nearest-even.
+    unsigned int m = mant32 | 0x800000u;
+    const int shift = 14 - e;
+    const unsigned int half = 1u << (shift - 1);
+    m += half - 1u + ((m >> shift) & 1u);
+    return (unsigned short)(sign | (m >> shift));
+  }
+  unsigned int m = mant32 + 0x1000u;
+  if (m & 0x800000u) {
+    m = 0;
+    ++e;
+    if (e >= 31) return (unsigned short)(sign | 0x7C00u);
+  }
+  return (unsigned short)(sign | ((unsigned short)e << 10) | (m >> 13));
 }
 )cuda";
 
