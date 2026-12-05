@@ -4479,6 +4479,142 @@ extern "C" __global__ void attn_tiled_pre_gqa2x4_q(const float* __restrict__ q,
 )cuda";
 
 
+
+// ---------------------------------------------------------------------------
+// MoE grouped-GEMM helpers (prefill): one batched weight dequantisation per expert
+// batch (multi-source -> contiguous fp16 slab) and a routed-row gather into a
+// contiguous fp16 matrix, so one cublasGemmGroupedBatchedEx call runs all expert
+// GEMMs.  Requires kQuantCommon + kDequantF16 earlier in the NVRTC module (the
+// helpers q4k_scale_min / pf_half / pf_pack8 / half_to_float are reused from there).
+// Interface for prefill-fast: docs/reports/MOE-GROUPED-GEMM.md.
+// ---------------------------------------------------------------------------
+inline const char* kMoeGrouped = R"cuda(
+// Gather nact routed activation rows from x[n_tokens][H] (f32) into out[nact][H] f16.
+// idx[r] is the source token row (the router's all_idx).  One block per routed row.
+extern "C" __global__ void moe_gather_f16(const float* __restrict__ x,
+                                          const int* __restrict__ idx,
+                                          unsigned short* __restrict__ out, int nact, int H) {
+  const int r = blockIdx.x;
+  if (r >= nact) return;
+  const int src = idx[r];
+  const long long base = (long long)src * H;
+  const long long dst = (long long)r * H;
+  for (int c = threadIdx.x; c < H; c += blockDim.x)
+    out[dst + c] = float_to_half_bits(x[base + c]);
+}
+
+// Multi-source Q4_K -> fp16 slab.  Each warp dequantises one 256-value super-block;
+// global block g maps to expert e = g / blocks_per_expert, block local = g % bpe.
+// out: uint4, 32 uints per block (256 fp16).
+extern "C" __global__ void moe_dequant_q4k_f16_multi(
+    const unsigned char* const* __restrict__ srcs, uint4* __restrict__ out,
+    int blocks_per_expert, int experts) {
+  const int lane = threadIdx.x & 31;
+  const long long g = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const long long total = (long long)blocks_per_expert * experts;
+  if (g >= total) return;
+  const int e = (int)(g / blocks_per_expert);
+  const long long local = g - (long long)e * blocks_per_expert;
+  const unsigned char* p = srcs[e] + local * 144;
+  const float d = half_to_float(*(const unsigned short*)(p));
+  const float dmin = half_to_float(*(const unsigned short*)(p + 2));
+  const unsigned char* scales = p + 4;
+  const unsigned char* qs = p + 16;
+  const int e0 = lane * 8;
+  const int g2 = e0 >> 6, half = (e0 & 63) >> 5, l0 = e0 & 31;
+  int sc = 0, mn = 0;
+  q4k_scale_min(g2 * 2 + half, scales, &sc, &mn);
+  const float scale = d * (float)sc, bias = dmin * (float)mn;
+  const unsigned char* qp = qs + g2 * 32 + l0;
+  const int sh = half * 4;
+  unsigned short v[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) v[i] = pf_half(scale * (float)((qp[i] >> sh) & 0xF) - bias);
+  out[g * 32 + lane] = pf_pack8(v);
+}
+
+// Multi-source Q5_K -> fp16 slab (176 B / 256 values).
+extern "C" __global__ void moe_dequant_q5k_f16_multi(
+    const unsigned char* const* __restrict__ srcs, uint4* __restrict__ out,
+    int blocks_per_expert, int experts) {
+  const int lane = threadIdx.x & 31;
+  const long long g = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const long long total = (long long)blocks_per_expert * experts;
+  if (g >= total) return;
+  const int e = (int)(g / blocks_per_expert);
+  const long long local = g - (long long)e * blocks_per_expert;
+  const unsigned char* p = srcs[e] + local * 176;
+  const float d = half_to_float(*(const unsigned short*)(p));
+  const float dmin = half_to_float(*(const unsigned short*)(p + 2));
+  const unsigned char* scales = p + 4;
+  const unsigned char* qh = p + 16;
+  const unsigned char* qs = p + 48;
+  const int e0 = lane * 8;
+  const int g2 = e0 >> 6, half = (e0 & 63) >> 5, l0 = e0 & 31;
+  const int sub = g2 * 2 + half;
+  int sc = 0, mn = 0;
+  q4k_scale_min(sub, scales, &sc, &mn);
+  const float scale = d * (float)sc, bias = dmin * (float)mn;
+  const unsigned char* qp = qs + (sub >> 1) * 32 + l0;
+  const int sh = (sub & 1) * 4;
+  unsigned short v[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int q = ((qp[i] >> sh) & 0xF) | (((qh[l0 + i] >> sub) & 1) << 4);
+    v[i] = pf_half(scale * (float)q - bias);
+  }
+  out[g * 32 + lane] = pf_pack8(v);
+}
+
+// Multi-source Q6_K -> fp16 slab (210 B / 256 values).
+extern "C" __global__ void moe_dequant_q6k_f16_multi(
+    const unsigned char* const* __restrict__ srcs, uint4* __restrict__ out,
+    int blocks_per_expert, int experts) {
+  const int lane = threadIdx.x & 31;
+  const long long g = (long long)blockIdx.x * 8 + (threadIdx.x >> 5);
+  const long long total = (long long)blocks_per_expert * experts;
+  if (g >= total) return;
+  const int e = (int)(g / blocks_per_expert);
+  const long long local = g - (long long)e * blocks_per_expert;
+  const unsigned char* p = srcs[e] + local * 210;
+  const float d = half_to_float(*(const unsigned short*)(p + 208));
+  const unsigned char* ql = p;
+  const unsigned char* qh = p + 128;
+  const signed char* sc = (const signed char*)(p + 192);
+  const int e0 = lane * 8;
+  const int n2 = e0 >> 7, q = (e0 & 127) >> 5, l0 = e0 & 31;
+  const int is = l0 >> 4;
+  const int qi = n2 * 64 + l0 + ((q & 1) ? 32 : 0);
+  const int hi = n2 * 32 + l0;
+  const int sh = 2 * q, nb = (q >= 2) ? 4 : 0;
+  const float s = d * (float)sc[n2 * 8 + is + sh];
+  unsigned short v[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int qv = (int)(((ql[qi + i] >> nb) & 0xF) | (((qh[hi + i] >> sh) & 3) << 4)) - 32;
+    v[i] = pf_half(s * (float)qv);
+  }
+  out[g * 32 + lane] = pf_pack8(v);
+}
+
+// Multi-source Q8_0 -> fp16 slab (34 B / 32 values; one block per 32 threads).
+extern "C" __global__ void moe_dequant_q8_0_f16_multi(
+    const unsigned char* const* __restrict__ srcs, unsigned short* __restrict__ out,
+    int blocks_per_expert, int experts) {
+  const int lane = threadIdx.x & 31;
+  const long long g = (long long)blockIdx.x;
+  const long long total = (long long)blocks_per_expert * experts;
+  if (g >= total) return;
+  const int e = (int)(g / blocks_per_expert);
+  const long long local = g - (long long)e * blocks_per_expert;
+  const unsigned char* p = srcs[e] + local * 34;
+  const float d = half_to_float(*(const unsigned short*)p);
+  const signed char* q = (const signed char*)(p + 2);
+  out[g * 32 + lane] = float_to_half_bits(d * (float)q[lane]);
+}
+)cuda";
+
+
 // ---------------------------------------------------------------------------
 // Generic architecture blocks (metadata/tensor driven; used by the extended
 // per-layer dense path, harmless for every other model):

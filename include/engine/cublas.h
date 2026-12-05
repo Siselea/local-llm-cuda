@@ -31,4 +31,23 @@ void gemm_f16_tn(int m, int n, int k, const void* A, const void* W, float* C);
 // Row-major bf16 GEMM with f32 accumulate: C = A * B (all bf16 on device)
 void gemm_bf16(int m, int n, int k, const void* A, const void* B, void* C);
 
+// ---- grouped GEMM (MoE prefill: one call for many expert GEMMs) --------------
+// CUDA handle (cublasHandle_t) of the engine's cuBLAS context.
+void* handle();
+// True when this cuBLAS exports cublasGemmGroupedBatchedEx (CUDA >= 12.2).
+bool grouped_supported();
+
+struct GroupedGemm {
+  const void* A;   // [m_i, k] fp16 row-major (activation rows for that expert)
+  const void* B;   // [n, k]   fp16 row-major (expert weight rows)
+  float* C;        // [m_i, n] f32 row-major
+  int m;           // per-problem rows (expert token count; differs per expert)
+};
+
+// One cublasGemmGroupedBatchedEx call, one group per problem (group_size=1) so the
+// per-expert M may differ: C_i = A_i * B_i^T, f16 inputs, f32 accumulate.
+// `stream`: pass cuda::current_stream() (or nullptr for the legacy default stream).
+void gemm_f16_nt_grouped(const GroupedGemm* problems, int count, int n, int k,
+                         void* stream);
+
 }  // namespace cublas
