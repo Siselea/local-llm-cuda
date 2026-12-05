@@ -54,10 +54,13 @@ prompt：zh 自然（散文指令，n=200）、en 自然（光合作用解释，
 | 默认 flags | en 自然 k=2 | **首次分叉 @42** |
 | 默认 flags | zh 重复 k=1 | **首次分叉 @115** |
 
-- 同一配置（en 自然 k=1）在生产组一致、默认组 @97 分叉；en k=2 两组一次一致一次 @42 ⇒
-  **verify 路径存在非确定性**（batch verify 的归约/工作区/多流顺序），不是单纯的"固定偏差"。
-- 与 `docs/MTP-NUMERICS.md` 早已记录的警告吻合（"batch-verify 的数值路径与单 token greedy
-  不同，35B 上前 147 token 一致后可能分叉"）。本次把"分叉点不确定 + 跨运行不同"补齐为证据。
+- **更正（见 `docs/reports/VERIFY-DETERMINISM.md`）**：生产组与默认组用了不同的优化 flags
+  （`--cpu-int8/--win-affinity/--dev-route/--layer-graph-auto`），两组数值路径本就不同，因此
+  "跨组同配置分叉点不同"**不能**作为非确定性证据。真正的随机性需"同 flags、同进程重复"验证
+  （工具已就绪 `tools/mtp_bench.cpp --repeat-spec N`，等 35B 窗口）。
+- 当前可下的结论：verify batch 与单 token decode 的差异是**确定性**的数值非等价（batch 多行
+  前向的舍入 vs 单 token GEMV），与 `docs/MTP-NUMERICS.md` 的警告一致；它足以导致 gate 1
+  （逐 token 一致）失败，但不能据此声称"随机/非确定"。
 
 ## 5. `mtp_k` 最优值
 

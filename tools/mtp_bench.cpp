@@ -70,6 +70,7 @@ int main(int argc, char** argv) {
   std::string model;
   int n_nat = 200, n_neg = 120, ctx = 4096;
   bool plain_only = false;
+  int repeat_spec = 1;   // run each spec config N times and compare ids (determinism test)
   std::vector<std::string> filtered;
   filtered.push_back(argv[0]);
   for (int i = 1; i < argc; ++i) {
@@ -83,6 +84,7 @@ int main(int argc, char** argv) {
     else if (a == "--neg-n") n_neg = std::atoi(need("--neg-n").c_str());
     else if (a == "--ctx") ctx = std::atoi(need("--ctx").c_str());
     else if (a == "--plain-only") plain_only = true;
+    else if (a == "--repeat-spec") repeat_spec = std::atoi(need("--repeat-spec").c_str());
     else filtered.push_back(a);
   }
   std::vector<char*> cargv;
@@ -176,17 +178,32 @@ int main(int argc, char** argv) {
           if (gen[i] != gref[i]) { first_bad = i; break; }
         const bool match = first_bad < 0 && gen.size() == gref.size();
         const double dec_ms = st.decode_tokens > 0 ? st.decode_ms / st.decode_tokens : 0.0;
+        // Repeatability: rerun the same config N times; ids must be identical.
+        int repeat_mismatch = 0;
+        int repeat_first_bad = -1;
+        for (int rep = 1; rep < repeat_spec; ++rep) {
+          runner::DenseRunner::SpecStats st2;
+          std::vector<int> g2 = r.spec_generate(ids, n_gen, &st2);
+          if (g2 != gen && repeat_first_bad < 0) {
+            repeat_first_bad = 0;
+            const int c = std::min(static_cast<int>(g2.size()), static_cast<int>(gen.size()));
+            for (int i = 0; i < c; ++i)
+              if (g2[i] != gen[i]) { repeat_first_bad = i; break; }
+          }
+          ++repeat_mismatch;
+        }
         std::printf(
             "[spec ] prompt=%s k=%d gen_match=%s first_bad=%d alpha=%.4f drafted=%d "
             "accepted=%d rounds=%d decode_ms=%.1f tok/s=%.2f wall_ms=%.1f "
             "draft_ms_round=%.2f verify_ms_round=%.2f verify_batch_ms=%.2f "
-            "emitted=%d\n",
+            "emitted=%d repeats=%d repeat_stable=%s repeat_first_bad=%d\n",
             p.name, k, match ? "yes" : "NO", first_bad, alpha, st.drafted, st.accepted,
             st.rounds, dec_ms, dec_ms > 0 ? 1000.0 / dec_ms : 0.0, wall,
             st.rounds ? st.draft_ms / st.rounds : 0.0,
             st.rounds ? st.verify_ms / st.rounds : 0.0,
             st.verify_fwd ? st.verify_ms / st.verify_fwd : 0.0,
-            static_cast<int>(gen.size()));
+            static_cast<int>(gen.size()), repeat_spec,
+            repeat_first_bad < 0 ? "yes" : "NO", repeat_first_bad);
         std::fflush(stdout);
       }
     }
