@@ -49,6 +49,8 @@ build tests/test_q35_conv.cpp test_q35_conv.exe
 build tests/test_kernel_bounds.cpp test_kernel_bounds.exe
 build tests/test_prefill_attn_gqa.cpp test_prefill_attn_gqa.exe
 build tests/test_prefill_attn_gqa_quant.cpp test_prefill_attn_gqa_quant.exe
+build tests/test_moe_grouped.cpp test_moe_grouped.exe
+build tests/bench_moe_grouped.cpp bench_moe_grouped.exe
 build tests/test_kv_quant_heads.cpp test_kv_quant_heads.exe
 build tests/test_q35_geometry.cpp test_q35_geometry.exe
 build tests/test_mla_cache_cmp.cpp test_mla_cmp.exe
