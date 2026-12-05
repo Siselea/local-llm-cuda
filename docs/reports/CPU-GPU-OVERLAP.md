@@ -91,3 +91,71 @@ memory.used/free）写进 `summary.json` 的 `gpu_snapshot` 字段和日志，�
   否则记录"当前结构下 CPU/GPU 同层重叠收益不足，不作原型"。
 - 与 pin 的关系：pin 实验已证明"增加跨设备调度点"在当前 launch 机制下会反噬；本测量的
   目的正是先量化**现有串行结构里已经存在的空闲窗口**，再决定是否值得引入更多调度。
+
+---
+
+## 6. 实测数据（2026-12-05，35B，窗口内一次 probe + 一次 kprof）
+
+### 6.1 运行元数据（环境快照，必须随数据一起读）
+- GPU 起始：used 1416 MiB / 12288 MiB（free ≈10.8 GiB）；
+  `compute-apps`：Edge ×3、Motrix、NVIDIA Overlay、SystemSettings、bilibili 等桌面应用在场
+  （用户在用机器）—— 背景占用存在，但显存足够装载。
+- 放置：probe 与 kprof 两次都是 **`gpu_moe_layers=9/40`（31 个 CPU 专家层 / 9 个 GPU 层）**；
+  计划值 8 层、自适应扩展到 9。**这与 lead 记录的 27/13 不同**（更干净的窗口或更多显存时
+  GPU 层会更多）⇒ 本数据标注为"桌面占用下的放置（31/9）"，判据只用相对分解，不用绝对 tok/s。
+- 命令：`python tools/overlap_probe.py ... --n 32 --ctx 4096 --skip 8`，运行 50 s。
+
+### 6.2 每 decode token 分解（`ENGINE_PROF_ACC=1`，n=24 计数 token）
+| 项 | ms/token |
+|---|---:|
+| **wall** | **47.543**（19.0 tok/s，桌面占用下） |
+| pre（embed/upload/setpos） | 0.119 |
+| pipeline | 45.017 |
+| head（final norm + lm_head + topk, GPU） | 0.107 |
+| head copy（topk/logits D2H + sync） | 2.409 |
+| **CPU 层合计（31 层 × 1.370）** | **42.469** |
+| **GPU 层合计（9 层 × 0.267）** | **2.407** |
+
+CPU 层内部（ms/layer，31 层）：
+| 项 | ms/layer | 占 CPU 层 |
+|---|---:|---:|
+| **host GEMV（可重叠的 CPU 工作）** | **0.927** | **67.7%** |
+| sync（等 router logits / D2H） | 0.213 | 15.6% |
+| launch | 0.049 | 3.6% |
+| other | 0.181 | 13.2% |
+| pre / route / tail | 0.099 / 0.010 / 0.036 | ~10%（与 other 有重叠口径） |
+
+每 token：**launches 170（CPU 62 / GPU 108），syncs 62（CPU 62 / GPU 0）**；
+CPU 层 overhead 合计 **13.733 ms/token**（sync 6.606 + launch 1.516 + other 5.612）。
+
+### 6.3 kprof（`ENGINE_KPROF=1`，同环境，n=16）：GPU 到底忙多久
+`[kprof] total GPU time 17.78 ms over 13 kernel kinds; GPU busy 30.4%`
+（把载荷运行下 wall 58.47 ms 中的 17.78 ms 记为 GPU 忙碌；**GPU 空闲约 70%**）
+主要 kernel（ms/token）：gemv_f32 5.77（120 calls，shared expert 3×40）、gemv_q8_0_bm 2.60、
+add_three 1.97、add_inplace 1.85、moe_shared_gate 1.55、silu_mul 1.38、
+moe_gateup_silu_dev 1.20（9 层）、moe_down_scatter_dev 0.50（9 层）、moe_route 0.42（9 层）、
+rmsnorm4 0.27、zero_fill 0.21、lm_head/topk 0.05。
+⇒ CPU 是临界路径（host GEMV 0.927×31 = **28.7 ms/token**），GPU 有大量空闲可被隐藏。
+
+### 6.4 重叠上限（两种口径）
+1. **probe 口径（lead 定义）**：`wall − max(CPU_total, GPU_total+head)`
+   = 47.543 − max(42.469, 2.514) = **5.07 ms/token = 10.7%**（上界；含 pre/head_copy 等
+   未必可重叠的部分）⇒ **刚好达到 ≥10% 判据**。
+2. **kprof 口径（结构性潜力）**：整 token GPU 忙碌 17.78 ms，而 CPU 临界路径 42.47 ms；
+   GPU 工作里约 (17.78 − 2.4 − 0.1) ≈ **15 ms 目前是串在 CPU 层/GPU 层之间的**
+   （router/attention/shared/adds 等）。若做跨层流水（layer l 的 CPU GEMV 与 layer l+1 的
+   GPU 工作重叠），理论上最多可隐藏 ~15 ms（~30%），但其中包含每层 router sync 等
+   **强依赖**，现实收益预计落在 **8–15%**。
+
+### 6.5 结论（判据：≥10% 才做原型）→ **值得做第 2 步原型**
+- probe 口径 10.7% ≥ 10%，kprof 显示 GPU 空闲 70%、结构性可隐藏量 ~15 ms
+  ⇒ 重叠窗口真实存在，但没有到"轻松 2×"的程度：**预期收益 8–15%**（target ≥10%），
+  与仓库 PIPE 实验的量级（+34% 是多机两 GPU 的合并收益，不能直接类比）一致。
+- 第 2 步原型范围（确定性优先）：
+  1. 每层把 **router 之后的 GPU 工作（next-layer attention/dense/shared expert）提前异步
+     提交**，让它在 CPU host GEMV 期间执行；CPU 专家仍在线程池跑；
+  2. 用 **event 依赖**替代每层全流 sync（只同步真正需要的数据：router logits、tail add3）；
+  3. 双缓冲 hn/xout/router_logits，保持每层算术顺序不变 ⇒ 验收 **tokens 逐位一致**
+     （baseline 3 连跑 & 跨进程），decode 相对 baseline ≥10%；
+  4. 若第 2 步实测 <10% ⇒ 如实记录"当前 launch/sync 机制吃掉重叠收益"，停止该线。
+- 备注：绝对 tok/s（19.0）受桌面应用影响，不作为判据；相对分解（10.7%/GPU 空闲 70%）抗噪。
