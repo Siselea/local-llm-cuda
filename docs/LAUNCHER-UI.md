@@ -77,6 +77,25 @@ MODEL_DIR="$MODEL_DIR" bash tools/verify.sh   # ALL GREEN
 - 调整窗口尺寸后关闭再打开仍恢复；
 - 性能开关展开/折叠、日志/状态折叠、预设按钮、全部 118 个 schema 参数均保留。
 
+## 可复跑的 GUI e2e
+
+`tools/launcher_ui_e2e.py` 是启动器的真实 Win32 GUI 回归（不是 `verify.sh` 的一部分）：
+
+```bash
+# 前置：build/launcher.exe + build/engine.exe、MODEL_DIR 含 0.5B 模型、
+# 有桌面 GUI 会话、GPU 空闲、7030 端口空闲
+set MODEL_DIR=D:\models
+python tools/launcher_ui_e2e.py
+```
+
+脚本实际执行：启动 launcher 窗口 → 等模型扫描 → 在原生 ComboBox 选 0.5B →
+点「启动引擎」→ 轮询 `/health` → `GET /` 断言 `<title>本地对话</title>` →
+点「打开对话页」→ 点「停止」→ 断言 `/health` 失败且引擎进程退出。
+结果写到 `build/logs/launcher-e2e/report.json`；任一步失败返回非 0。
+
+它需要可见桌面，因此**不加入 `tools/verify.sh`**；适合手动验收或可选的
+Windows GUI CI job。`verify.sh` 仍是纯 headless 回归。
+
 ## 兼容性
 
 - 旧 `docs/images/launcher-main.png` / `launcher-model-scan.png` 是历史版本截图，未删除。
