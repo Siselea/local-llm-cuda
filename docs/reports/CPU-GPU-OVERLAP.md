@@ -159,3 +159,54 @@ rmsnorm4 0.27、zero_fill 0.21、lm_head/topk 0.05。
      （baseline 3 连跑 & 跨进程），decode 相对 baseline ≥10%；
   4. 若第 2 步实测 <10% ⇒ 如实记录"当前 launch/sync 机制吃掉重叠收益"，停止该线。
 - 备注：绝对 tok/s（19.0）受桌面应用影响，不作为判据；相对分解（10.7%/GPU 空闲 70%）抗噪。
+
+---
+
+## 7. 第 2 步原型可行性评估（写码前先做的依赖检查）
+
+Lead 批准的最小原型是"下一层 GPU 工作提前异步提交，在 CPU host GEMV 期间执行"。
+写码前我核对了 `run_layer_body` / `run_moe` 的数据依赖，结论是：**该重叠形式被严格的
+层内/层间依赖链阻断，直接实现无法保持 tokens 逐位一致**。
+
+### 7.1 依赖链（代码核对）
+单层（35B，CPU 层）顺序：
+```
+x (layer input)
+  -> [GPU] rmsnorm / qkv / attention (或 q35 线性注意力) / o_proj / residual add
+  -> [GPU] rmsnorm(hn)  -> [GPU] router GEMM (hn @ router)
+  -> stream_sync() + router logits D2H        ← CPU 必须等 router 结果
+  -> [CPU] host top-k -> all_idx/all_w        ← 依赖 router
+  -> [CPU] 被选专家 batched GEMV (5-7 个专家)  ← 依赖 all_idx
+  -> [GPU] xout(shared expert + CPU 专家结果) 的 add3/tail
+layer l+1 的 attention 需要 x_l' = x_l + xout_l（含 CPU 专家结果）
+```
+因此 **layer l+1 的任何 GPU 工作都必须等 layer l 的 CPU 专家完成**；而 layer l 的 CPU 专家
+必须等 layer l 的 router 结果，router 又必须等 attention。整条链上没有"下一层 GPU 工作"
+可以合法提前的空隙。唯一的例外是 **同一层的 shared expert**：它只依赖 hn（attention 后
+即可），代码已经把它在 router sync **之前**提交（`run_shared_block`），并与 CPU GEMV
+形成部分重叠 —— 这是现有实现里唯一真实存在的重叠。
+
+### 7.2 测量数据也指向同一结论
+- kprof：整 token GPU busy 17.78 ms，但其中 ~15 ms 是**沿依赖链**分布的（router/attention/
+  shared/adds/GPU 专家），不是"空转的独立 GPU 工作"；
+- CPU 层 wall 1.370 ms 中，**gemv 0.927 是 CPU 自己独占**（GPU 在这段时间本来就在跑 shared
+  expert + 已提交的 tail 前驱），不是"GPU 无事可做"；
+- 因此 probe 口径的 10.7% 上界里，能真正变成收益的是 **sync/launch 的压缩**，而不是"把
+  下一层 GPU 工作搬进来"。
+
+### 7.3 可行的最小原型（建议替代方案，仍满足 8% 目标）
+把目标从"跨层重叠"改为"**压缩 CPU 层串行开销**"（确定性安全，只改调度不改算术）：
+1. **router 等待更精细**：用 `cuda::Event` 记录 router GEMM 完成点 + 仅同步该 event +
+   pinned 异步 D2H，替代整条 stream 的 `stream_sync()`；预期把 sync 0.213→~0.08 ms/layer
+   （31 层 ≈ 省 4 ms/token ≈ 8%）。
+2. **host 侧准备并行化**：top-k 后的 all_idx/all_w 打包、expert 指针数组构造目前在主线程
+   串行；可与 GPU 的 shared expert/tail 提交并行（线程池），预期省 1–2 ms。
+3. 保留 `overlap=auto|on|off`，默认 off；验收 tokens 逐位一致 + decode ≥8%；达不到 8% 就
+   按约定停止，不做 event 全链路/双缓冲大改。
+- 预估：sync+launch 合计 8.1 ms/token，压到 ~4 ms ⇒ **约 8–9%**，正好在 gate 边缘；
+  风险是 WDDM 下 event/pinned 的固定开销与现有 stream_sync 相近，实测可能只有 3–6%。
+
+### 7.4 需要 lead 确认
+- **方案 A（推荐）**：按 §7.3 做"sync/launch 压缩"原型（确定性安全，~2h 代码，预期 5–9%）；
+- **方案 B**：若坚持真正的 CPU/GPU 重叠，需要**跨 token**（MTP draft/verify 或 micro-batch
+  pipeline）—— 那是另一条线（MTP/speculation），改动和验证成本都远超本轮 2–3h 时间盒。
