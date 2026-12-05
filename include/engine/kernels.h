@@ -4168,18 +4168,23 @@ extern "C" __global__ void f16_to_f32_ld(const unsigned short* __restrict__ in,
 inline const char* kAttnTiledPreGqa = R"cuda(
 // Prefill attention with the GQA group sharing the K/V stream inside one warp.
 // attn_tiled_pre already reuses a K/V row across 8 query rows of the same head, but
-// the 4 query heads of one KV head still run in separate blocks and each re-reads the
-// whole key history (4x).  Here one warp owns one query row and *all* rep query heads
-// of its KV head: the K/V row is loaded once per (row, key) and used by every head.
+// the query heads of one KV head still run in separate blocks and each re-reads the
+// whole key history.  Here one warp owns one query row and *all* rep query heads of
+// its KV head: the K/V row is loaded once per (row, key) and used by every head.
 // Per-head arithmetic (dot order, online softmax, V accumulation) is unchanged, so the
 // results are bit-identical to attn_tiled_pre.  f32 KV with head_dim == 256 only.
-extern "C" __global__ void attn_tiled_pre_gqa(const float* __restrict__ q,
-                                              const float* __restrict__ Kf,
-                                              const float* __restrict__ Vf,
-                                              float* __restrict__ out,
-                                              const int* __restrict__ pstart, int n_tokens,
-                                              int n_head, int n_kv, int D, int max_seq,
-                                              int rep) {
+//
+// R = query heads handled per warp (register budget: R*8 floats for q, R*8 for acc,
+// R each for m/s).  R=4 is the original kernel (rep 1..4).  R=8 is for models like
+// 35B (n_head=16, n_kv=2, rep=8): one warp then serves the whole KV group, so K/V
+// traffic drops ~8x compared to the non-GQA prefill kernel.  The R=4 instantiation
+// keeps the previous kernel's math and ordering.
+template <int R>
+__device__ __forceinline__ void attn_tiled_pre_gqa_impl(
+    const float* __restrict__ q, const float* __restrict__ Kf,
+    const float* __restrict__ Vf, float* __restrict__ out,
+    const int* __restrict__ pstart, int n_tokens, int n_head, int n_kv, int D,
+    int max_seq, int rep) {
   const int hkv = blockIdx.y;
   const int w = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -4189,11 +4194,11 @@ extern "C" __global__ void attn_tiled_pre_gqa(const float* __restrict__ q,
   const float scale = rsqrtf((float)D);
   const int e0 = lane * 8;
   const long long row0 = (long long)hkv * max_seq;
-  float qr[4][8];
-  float acc[4][8];
-  float m[4], s[4];
+  float qr[R][8];
+  float acc[R][8];
+  float m[R], s[R];
 #pragma unroll
-  for (int r = 0; r < 4; ++r) {
+  for (int r = 0; r < R; ++r) {
     if (r < rep) {
       const float* qh = q + ((long long)i * n_head + hkv * rep + r) * D + e0;
       const float4 q0 = *reinterpret_cast<const float4*>(qh);
@@ -4214,7 +4219,7 @@ extern "C" __global__ void attn_tiled_pre_gqa(const float* __restrict__ q,
     const float4 v0 = *reinterpret_cast<const float4*>(vp);
     const float4 v1 = *reinterpret_cast<const float4*>(vp + 4);
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < R; ++r) {
       if (r >= rep) break;
       float dot = qr[r][0] * k0.x + qr[r][1] * k0.y + qr[r][2] * k0.z + qr[r][3] * k0.w +
                   qr[r][4] * k1.x + qr[r][5] * k1.y + qr[r][6] * k1.z + qr[r][7] * k1.w;
@@ -4236,7 +4241,7 @@ extern "C" __global__ void attn_tiled_pre_gqa(const float* __restrict__ q,
     }
   }
 #pragma unroll
-  for (int r = 0; r < 4; ++r) {
+  for (int r = 0; r < R; ++r) {
     if (r >= rep) break;
     float* op = out + ((long long)i * n_head + hkv * rep + r) * D + e0;
     const float inv = s[r] > 0.f ? 1.f / s[r] : 0.f;
@@ -4245,7 +4250,104 @@ extern "C" __global__ void attn_tiled_pre_gqa(const float* __restrict__ q,
     op[6] = acc[r][6] * inv; op[7] = acc[r][7] * inv;
   }
 }
+
+extern "C" __global__ void attn_tiled_pre_gqa(const float* __restrict__ q,
+                                              const float* __restrict__ Kf,
+                                              const float* __restrict__ Vf,
+                                              float* __restrict__ out,
+                                              const int* __restrict__ pstart, int n_tokens,
+                                              int n_head, int n_kv, int D, int max_seq,
+                                              int rep) {
+  attn_tiled_pre_gqa_impl<4>(q, Kf, Vf, out, pstart, n_tokens, n_head, n_kv, D, max_seq,
+                             rep);
+}
+
 )cuda";
+
+// rep == 8, two R=4 warps per query row (both warps of a row are adjacent in the same
+// block and walk the K/V stream in lockstep, so the second warp's loads hit L1/L2).
+// Occupancy: 108 regs/warp vs 194 for the single-warp R=8 version.
+inline const char* kAttnTiledPreGqa2x4 = R"cuda(
+extern "C" __global__ void attn_tiled_pre_gqa2x4(const float* __restrict__ q,
+                                                 const float* __restrict__ Kf,
+                                                 const float* __restrict__ Vf,
+                                                 float* __restrict__ out,
+                                                 const int* __restrict__ pstart, int n_tokens,
+                                                 int n_head, int n_kv, int D, int max_seq,
+                                                 int rep) {
+  const int hkv = blockIdx.y;
+  const int w = threadIdx.x >> 5;
+  const int rpb = blockDim.x >> 6;   // rows per block = warps / 2
+  const int i = blockIdx.x * rpb + (w >> 1);
+  const int head_base = (w & 1) * 4;
+  if (i >= n_tokens) return;
+  const int lane = threadIdx.x & 31;
+  const int qpos = *pstart + i;
+  const float scale = rsqrtf((float)D);
+  const int e0 = lane * 8;
+  const long long row0 = (long long)hkv * max_seq;
+  constexpr int R = 4;
+  float qr[R][8];
+  float acc[R][8];
+  float m[R], s[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float* qh = q + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float4 q0 = *reinterpret_cast<const float4*>(qh);
+    const float4 q1 = *reinterpret_cast<const float4*>(qh + 4);
+    qr[r][0] = q0.x; qr[r][1] = q0.y; qr[r][2] = q0.z; qr[r][3] = q0.w;
+    qr[r][4] = q1.x; qr[r][5] = q1.y; qr[r][6] = q1.z; qr[r][7] = q1.w;
+    m[r] = -1e30f;
+    s[r] = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[r][e] = 0.f;
+  }
+  for (int j = 0; j <= qpos; ++j) {
+    const float* kp = Kf + (row0 + j) * D + e0;
+    const float4 k0 = *reinterpret_cast<const float4*>(kp);
+    const float4 k1 = *reinterpret_cast<const float4*>(kp + 4);
+    const float* vp = Vf + (row0 + j) * D + e0;
+    const float4 v0 = *reinterpret_cast<const float4*>(vp);
+    const float4 v1 = *reinterpret_cast<const float4*>(vp + 4);
+    float dots[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+      dots[r] = qr[r][0] * k0.x + qr[r][1] * k0.y + qr[r][2] * k0.z + qr[r][3] * k0.w +
+                qr[r][4] * k1.x + qr[r][5] * k1.y + qr[r][6] * k1.z + qr[r][7] * k1.w;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+      for (int r = 0; r < R; ++r) dots[r] += __shfl_xor_sync(0xffffffffu, dots[r], off);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float dot = dots[r] * scale;
+      if (dot > m[r]) {
+        const float corr = expf(m[r] - dot);
+        s[r] *= corr;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[r][e] *= corr;
+        m[r] = dot;
+      }
+      const float p = expf(dot - m[r]);
+      s[r] += p;
+      acc[r][0] += p * v0.x; acc[r][1] += p * v0.y; acc[r][2] += p * v0.z;
+      acc[r][3] += p * v0.w; acc[r][4] += p * v1.x; acc[r][5] += p * v1.y;
+      acc[r][6] += p * v1.z; acc[r][7] += p * v1.w;
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    float* op = out + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float inv = s[r] > 0.f ? 1.f / s[r] : 0.f;
+    op[0] = acc[r][0] * inv; op[1] = acc[r][1] * inv; op[2] = acc[r][2] * inv;
+    op[3] = acc[r][3] * inv; op[4] = acc[r][4] * inv; op[5] = acc[r][5] * inv;
+    op[6] = acc[r][6] * inv; op[7] = acc[r][7] * inv;
+  }
+}
+)cuda";
+
+
 
 // ---------------------------------------------------------------------------
 // Generic architecture blocks (metadata/tensor driven; used by the extended
