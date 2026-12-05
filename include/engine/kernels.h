@@ -4531,13 +4531,122 @@ extern "C" __global__ void attn_tiled_pre_gqa2x4_h(const float* __restrict__ q,
     for (int r = 0; r < R; ++r) {
       const float dot = dots[r] * scale;
       if (dot > m[r]) {
-        const float corr = expf(m[r] - dot);
+        const float corr = __expf(m[r] - dot);
         s[r] *= corr;
 #pragma unroll
         for (int e = 0; e < 8; ++e) acc[r][e] *= corr;
         m[r] = dot;
       }
-      const float p = expf(dot - m[r]);
+      const float p = __expf(dot - m[r]);
+      s[r] += p;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) acc[r][e] += p * vv[e];
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    float* op = out + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float inv = s[r] > 0.f ? 1.f / s[r] : 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) op[e] = acc[r][e] * inv;
+  }
+}
+
+// half2 experiment for the f16 2x4 kernel: the 8-dim Q.K dot becomes 4 packed-f16
+// multiply-adds (fma.rn.f16x2, inline PTX) instead of 8 f32 FMA + 8 cvt; the final dot
+// is reduced in f32 (sum of the two half lanes), so only the 4 partial products per lane
+// are rounded to f16.  V keeps the cvt + f32 FMA path (accumulating p*V in f16 is not
+// accurate enough for a 2048-key causal softmax).
+__device__ __forceinline__ unsigned int h2_from_f32(float lo, float hi) {
+  unsigned short a, b;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(a) : "f"(lo));
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(b) : "f"(hi));
+  return (unsigned int)a | ((unsigned int)b << 16);
+}
+__device__ __forceinline__ unsigned int h2_fma(unsigned int a, unsigned int b,
+                                               unsigned int c) {
+  unsigned int d;
+  asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
+  return d;
+}
+__device__ __forceinline__ float h2_lo(unsigned int a) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)(a & 0xFFFFu)));
+  return f;
+}
+__device__ __forceinline__ float h2_hi(unsigned int a) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((unsigned short)(a >> 16)));
+  return f;
+}
+
+extern "C" __global__ void attn_tiled_pre_gqa2x4_h2(const float* __restrict__ q,
+                                                    const unsigned short* __restrict__ Kh,
+                                                    const unsigned short* __restrict__ Vh,
+                                                    float* __restrict__ out,
+                                                    const int* __restrict__ pstart,
+                                                    int n_tokens, int n_head, int n_kv, int D,
+                                                    int max_seq, int rep) {
+  const int hkv = blockIdx.y;
+  const int w = threadIdx.x >> 5;
+  const int rpb = blockDim.x >> 6;
+  const int i = blockIdx.x * rpb + (w >> 1);
+  const int head_base = (w & 1) * 4;
+  if (i >= n_tokens) return;
+  const int lane = threadIdx.x & 31;
+  const int qpos = *pstart + i;
+  const float scale = rsqrtf((float)D);
+  const int e0 = lane * 8;
+  const long long row0 = (long long)hkv * max_seq;
+  constexpr int R = 4;
+  unsigned int qh2[R][4];
+  float acc[R][8];
+  float m[R], s[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float* qh = q + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float4 q0 = *reinterpret_cast<const float4*>(qh);
+    const float4 q1 = *reinterpret_cast<const float4*>(qh + 4);
+    qh2[r][0] = h2_from_f32(q0.x, q0.y);
+    qh2[r][1] = h2_from_f32(q0.z, q0.w);
+    qh2[r][2] = h2_from_f32(q1.x, q1.y);
+    qh2[r][3] = h2_from_f32(q1.z, q1.w);
+    m[r] = -1e30f;
+    s[r] = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[r][e] = 0.f;
+  }
+  for (int j = 0; j <= qpos; ++j) {
+    const unsigned short* kp = Kh + (row0 + j) * D + e0;
+    const unsigned short* vp = Vh + (row0 + j) * D + e0;
+    const uint4 k4 = *reinterpret_cast<const uint4*>(kp);
+    const unsigned int kw[4] = {k4.x, k4.y, k4.z, k4.w};
+    float vv[8];
+    kv16_load_el(vp, 0, 8, vv);
+    float dots[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      unsigned int acc2 = 0u;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc2 = h2_fma(qh2[r][e], kw[e], acc2);
+      dots[r] = h2_lo(acc2) + h2_hi(acc2);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+      for (int r = 0; r < R; ++r) dots[r] += __shfl_xor_sync(0xffffffffu, dots[r], off);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float dot = dots[r] * scale;
+      if (dot > m[r]) {
+        const float corr = __expf(m[r] - dot);
+        s[r] *= corr;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[r][e] *= corr;
+        m[r] = dot;
+      }
+      const float p = __expf(dot - m[r]);
       s[r] += p;
 #pragma unroll
       for (int e = 0; e < 8; ++e) acc[r][e] += p * vv[e];

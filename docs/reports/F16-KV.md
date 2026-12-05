@@ -96,3 +96,53 @@ pd-split 在 `DenseRunner` 里新增了 **`cuda::Event prefill_stream_ev_[2]` / 
   `./build/test_prefill_attn_gqa_f16.exe --big`（内置 f32 2x4 基线 + f16 2x4 计时 +
   ≤65 ms 门；预期 ~51–60 ms vs f32 102 ms）。
 - 未改 `src/runner.cpp`：`kv_type==3` 时选 f16 变体的 dispatch 由 lead 在 runner 空出后统一接入。
+
+---
+
+## 4. P2 追查：f16 2x4 只有 1.03× 的原因（2026-12-05，lead 实测反馈）
+
+lead 在 main 上 `--big` 实测：f32 2x4 = 52.69 ms、f16 2x4 = 50.92 ms（1.03×），远低于
+"流量减半 ⇒ ~2×" 的预期。本轮的追查结论：
+
+### 4.1 先验证"16B 向量 load"假设（被证伪）
+编译出的 PTX 里 f16 kernel（`attn_tiled_pre_gqa2x4_h`）：
+```
+ld.global.nc.v4.u32  {r23,r24,r25,r26}, [%rd45]     ; K 行 16 B
+ld.global.nc.v4.u32  {r38,r39,r40,r41}, [%rd46]     ; V 行 16 B
+cvt.f32.f16 ×16（每个 key iteration，K/V 各 8）
+fma.rn.f32=84, mul.f32=84, add.f32=32（与 f32 kernel 完全相同）
+```
+⇒ 16 B 对齐向量 load 真的形成了（每 lane 8 个 f16 = 一条 `LDG.128`），不是 8 次 2 B load。
+**f16 的额外 ALU 只有 16 条 cvt/iteration**。
+
+### 4.2 重新算 f32 基线：52.7 ms 不是 HBM 地板
+M=4096 时 f32 K/V 有效流量 ≈ 34.4 GB，52.7 ms ⇒ **~653 GB/s 等效** —— 高于 HBM（3060 约
+336 GB/s）。原因是 2x4 布局的 K/V 行在同一个 block 的 4 个 query 行之间、以及按 i 顺序的
+相邻 block 之间被 **L2 命中**（K/V per position 8 KB，L2 3 MB 可覆盖一大段 j 窗口）。
+⇒ 前提"f32 是带宽受限"不成立；两个 kernel 在这个 shape 下都是 **ALU/指令受限**，所以
+减半 DRAM 流量并不会按比例提速。
+
+### 4.3 中 shape 实测（M=2048, max_seq=2048, 约 80 MB，GPU 窗口外可跑）
+| 变体 | ms | 相对 f32 |
+|---|---|---|
+| f32 2x4 rpb=4 | 14.04 | 1.00× |
+| f16 2x4（kv16_load_el + 精确 expf） | 12.0–12.7 | 1.1–1.2× |
+| f16 2x4（+ __expf） | 10.4 | 1.35× |
+| **f16 2x4 half2-dot（新）** | **10.0** | **1.40×** |
+
+half2-dot 变体 `attn_tiled_pre_gqa2x4_h2`：Q/K 保持 packed f16x2，8 维点积用 4 条
+`fma.rn.f16x2`（inline PTX，NVRTC 无 cuda_fp16.h）+ 最后 f32 归约，替代 8 条 f32 FMA +
+8 条 cvt；V 仍用 cvt+f32 累加（softmax 长累加若用 f16 精度不够）。正确性：vs f32
+`rel_l2 = 1.8e-4`（不变），vs 通用 f16 `6–9e-8`，GREEN 12 checks。
+最佳 rpb：f16 变体 **rpb=1/2**（block 64/128 线程，更多 block/SM）明显好于 rpb=4/8。
+
+### 4.4 预期与结论
+- 按中 shape 的 1.35–1.40× 外推，35B shape f32 52.7 ms ⇒ f16 **~38 ms（35–42 区间）**，
+  `--big` 复测等 lead 窗口（15 万 MB 级）。
+- **2× 在 SIMT 框架内不可达**：每个 key iteration 的 ALU（4 行 × 8 维 dot + acc = 64 FMA
+  + softmax + 5 步 warp 归约 ×4 行）本身占主导，f16 只省了 load 字节和部分 cvt。真正的
+  2× 需要 **tensor-core flash-attention**（`mma.sync` f16 QK^T + PV，shared-memory 分块），
+  属于 v2 候选；本版本 f16 KV 的价值仍是 **ctx×2 + decode KV 带宽**，prefill attention
+  附带 **~1.35–1.40×** 收益（52.7 → ~38 ms，仍显著但非翻倍）。
+- `--big` 复测命令（含 f32/f16/f16-half2 三者与 ≤65 ms 门）：
+  `./build/test_prefill_attn_gqa_f16.exe --big`。
