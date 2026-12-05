@@ -830,12 +830,16 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
             for (const auto& ly : ir_.layers)
               if (ly.n_expert_tensors > 0) ++n_moe_layers;
             if (n_moe_layers <= 0) n_moe_layers = 1;
-            const uint64_t per_expert = ir_.expert_bytes() / static_cast<uint64_t>(ne) +
-                                        (static_cast<uint64_t>(ne) ? 1u : 0u);
+            // ir_.expert_bytes() sums the expert tensors of ALL MoE layers, so divide by
+            // (n_expert * n_moe_layers) to get one expert's bytes in one layer.
+            const uint64_t per_expert =
+                ir_.expert_bytes() /
+                    (static_cast<uint64_t>(ne) * static_cast<uint64_t>(n_moe_layers)) + 1u;
             const uint64_t kv = static_cast<uint64_t>(kv_layer_bytes(max_seq_)) *
                                 static_cast<uint64_t>(n_kv_layers_);
             const uint64_t reserve =
-                kv + (static_cast<uint64_t>(cfg.get_int("workspace_mb")) << 20) +
+                kv + ir_.fixed_bytes() +
+                (static_cast<uint64_t>(cfg.get_int("workspace_mb")) << 20) +
                 (static_cast<uint64_t>(cfg.get_int("vram_margin_mb")) << 20) +
                 vram_extra_reserve_;
             const uint64_t free_now = cuda::mem_info().free_bytes;
