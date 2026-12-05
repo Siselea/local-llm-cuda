@@ -2777,7 +2777,11 @@ void DenseRunner::run_pipeline(int n, int start_pos, bool last_row_only) {
     run_layer(l, n, start_pos);
     {
       static const bool kLayerMs = ENGINE_ENV_ON("ENGINE_DBG_LAYERMS");
-      if (kLayerMs && n <= 2) {
+      // PD-split spike: per-layer prefill timing (n = rows of the prefill chunk).  The
+      // historical ENGINE_DBG_LAYERMS is decode-only (n <= 2), so a streaming design has
+      // no prefill per-layer numbers without this.
+      static const bool kPrefillLayerMs = ENGINE_ENV_ON("ENGINE_DBG_PREFILL_LAYERMS");
+      if ((kLayerMs && n <= 2) || kPrefillLayerMs) {
         const bool layer_cpu = layers_[l].is_moe && layers_[l].cpu_begin == 0 &&
                                ir_.moe.n_expert > 0;
         std::fprintf(stderr,
