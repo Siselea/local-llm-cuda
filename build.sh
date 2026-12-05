@@ -33,6 +33,7 @@ build tests/test_layer.cpp test_layer.exe
 build tests/test_quant.cpp test_quant.exe
 build tests/test_gemv.cpp  test_gemv.exe
 build tests/test_kv.cpp    test_kv.exe
+build tests/test_kv_f16.cpp test_kv_f16.exe
 build tests/test_model.cpp test_model.exe
 build tests/test_gguf.cpp  test_gguf.exe
 build tests/test_decode.cpp test_decode.exe

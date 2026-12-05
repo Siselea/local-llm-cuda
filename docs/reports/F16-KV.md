@@ -1,0 +1,78 @@
+# F16 KV 实现报告（v0.1.13）
+
+设计稿：`docs/reports/F16-KV-DESIGN.md`（已合入 main `8262b10`）。本文件记录实现进度与数据。
+
+---
+
+## 1. P1：kernels 层 f16 KV 支持（已完成，2026-12-05）
+
+按 lead 分段要求，本阶段**只改 `include/engine/kernels.h` + 新增测试**，未碰
+`runner.cpp`/`config.cpp`/`main.cpp`（`prefill-fast` 正在改这些文件）。
+
+### 1.1 改动
+| 项 | 内容 |
+|---|---|
+| `kKvQuantCommon` | `kv_block_bytes(3) = 64`（f16 无 block 头；block 仅用于让共享字节公式精确：row = nb*64 = D*2）；`kv_row_bytes(3,D)=nb*64`；`kv_get(3,row,i)` 直接读 `unsigned short`（硬件 `cvt.f32.f16`）；新增 `kv16_to_f32` / `kv16_load_el`（按 EL=8/4/2/1 用 16/8/4/2 B 对齐向量 load，避免逐元素 2B load） |
+| `kv_write_f16` | 新增到 `kKvQuantCommon` 字符串（runner 侧只需注册 kernel 名，无需新增模块字符串）：grid `n_tokens*n_kv`、block 128，写 `unsigned short` 行、`f32_to_half_bits`（RN-even） |
+| `attn_tiled` / `attn_tiled_gqa` / `attn_tiled_pre` | 各加 `kv_type==3` 分支（K dot 与 V 累加），其余数学（per-lane dot 顺序、online softmax、split-K/combine、f32 scratch）完全不变 |
+| `kAttnCachedW`（legacy 短 ctx f32） | 不改；f16 视为 tiled-only（设计稿 §5） |
+| 测试 | 新增 `tests/test_kv_f16.cpp`（`build.sh`/`verify.sh` 已接入） |
+
+**runner 侧待改（等 prefill-fast 合并后）**：`kv_quant_ok`/`kv_tiled_ok`、`kv_layer_bytes`
+（f16 走 quant 分支自动成立）、`kv_write_layer` 的 type3 分支、`run_attn` dispatch、
+`--kv-type f16` 解析、`engine info.kv_per_token.f16`、planner/pyref parity、ctx_auto 文案；
+以及 lead 拍板的 **WARN + 回退 f32**（`head_dim%32!=0 || head_dim>256`，日志含
+`kv-type f16 unsupported for head_dim=N (v1 supports D%32==0 && D<=256); using f32`）与
+**streaming prefill 组合拒绝**（`--kv-type f16` + `ENGINE_PREFILL_STREAM_GPU=1` ⇒
+显式拒绝/WARN 回退 f32；不要在 v1 叠加两条未验证路径）。
+
+### 1.2 测试结果
+`tests/test_kv_f16.cpp`：**KV F16: GREEN (148 checks)**，覆盖
+- D ∈ {32, 64, 128, 256} × GQA rep ∈ {1,2,4,8}（n_kv=2, n_head=2..16）× max_seq=16, tokens=8；
+- decode `attn_tiled`（nsplit=1 与 nsplit=4 + `attn_combine`）；
+- decode `attn_tiled_gqa`（rep≥2，nsplit=1/4）；
+- prefill `attn_tiled_pre`（rpb=8）；
+- `kv_write_f16` 输出与 host `fp16::float_to_half_bits` **逐位一致**；
+- 每个组合：f16 vs f32 `rel_l2 < 1e-3` **且 per-(token,head) argmax 一致**（unit 级
+  “token 一致”代理；模型级 token 对比在 P3 用 gen_regression 做）。
+
+### 1.3 待做（后续阶段）
+- **P2**：`attn_tiled_pre_gqa2x4` 的 f16 变体（35B M=4096 prefill attention 目标 ≤65ms；
+  f32 实测 102ms）。实现方式：在已有 2x4 字符串内追加 `attn_tiled_pre_gqa2x4_h`（无需新
+  NVRTC 模块字符串），runner 注册 + dispatch 在 P2 一并做。
+- **P3**（需 GPU 窗口 + runner 改动）：9B ctx9100 decode A/B（`--kv-type f16` vs f32），
+  记录 **decode tok/s 方向**（预期 f16 ≥ f32；若没有更快，诚实记录“f16 主要价值是 ctx ×2
+  而非 decode speed”）、logits rel_l2、greedy token 翻转比例；**ctx 翻倍实测**
+  （`engine info`/serve `[ctx] budget` 打印 f32 vs f16 max_ctx 对比）。
+- **P4**：CONFIG.md/launcher 文案、`verify.sh`/五套 gate、最终数据写入本报告。
+
+### 1.4 与 streaming prefill 的交互（lead 调整 3，P1 无 runner 改动故暂不生效）
+v1 实现 runner 侧时必须：`kv_type==f16 && ENGINE_PREFILL_STREAM_GPU` ⇒ 显式拒绝或
+WARN 回退 f32。理由：streaming 路径写 KV 的假设只在 f32 下验证过，两条新路径叠加会产生
+难定位的数值/顺序 bug；等 P2/P3 后再放开并测。
+
+### 1.5 v2 建议
+- gemma4 的 96/160/192/224 head_dim：复用 v0.1.9 的通用 `kv_get` 映射（`kv16_load_el`
+  的 else 分支已支持逐元素 load），代价是 decode 略慢；v1 按 lead 拍板 WARN 回退 f32。
+- 若 cuBLAS grouped 未来可用不影响本特性；f16 KV 与 MoE grouped 正交。
+- 可选：f16 KV 持久化 prefix cache 时，缓存头记录 `kv_type`（当前内存单槽无需改）。
+
+---
+
+## 2. 附带修复：main 上的 P0 测试崩溃（pd-split 引入，2026-12-05）
+
+验证 P1 时发现 `verify.sh` 在多处（`test_kernel_bounds` 的 ne=300/384、`test_model`/
+`test_decode` 等所有直接构造 `DenseRunner` 的测试）崩溃：`0xC0000005`，无任何输出。
+
+**根因**（bisect：`08a4948` 构建的 `test_model` 正常，`90bcbbf`（pd-split merge）构建即崩）：
+pd-split 在 `DenseRunner` 里新增了 **`cuda::Event prefill_stream_ev_[2]` / `done_ev_[2]`
+直接成员**。C++ 成员在构造函数体之前构造，而 `cuda::init()` 在构造函数体内才调用 →
+`Event::Event()` 里的 `g_driver.EventCreate` 是**空函数指针**，所有未先 `cuda::init()` 就构造
+`DenseRunner` 的程序（全部 C++ 测试；engine/serve 在 main 里先 init 所以不受影响）启动即崩溃。
+
+**修复**（`src/cuda.cpp`，本分支）：`cuda::Event` 改为**延迟创建**——`Event::Event()` 不再
+调用驱动，第一次 `record_on/stream_wait/record/synchronize/elapsed_ms` 时才 `cuEventCreate`。
+语义完全一致（事件仍按原顺序使用），且对“成员先于 `cuda::init()` 构造”的场景安全。
+`test_model`/`test_decode` 等恢复 PASS；`verify.sh` 恢复 ALL GREEN。
+（此项不涉及 `runner.cpp`；prefill-fast 若愿意也可把这两个成员改为 `std::unique_ptr<cuda::Event>`
+在 `prefill_stream_activate()` 里创建，效果等价。）

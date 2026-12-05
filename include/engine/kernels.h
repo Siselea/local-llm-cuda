@@ -3189,12 +3189,51 @@ __device__ __forceinline__ unsigned short f32_to_half_bits(float f) {
   return h;
 }
 __device__ __forceinline__ int kv_nblocks(int D) { return (D + 31) / 32; }
-__device__ __forceinline__ int kv_block_bytes(int kv_type) { return kv_type == 1 ? 34 : 18; }
+// Block bytes per 32 values.  f16 KV (kv_type 3) has no block header; the block
+// notion only keeps the shared byte formula exact: row = nb * 64 = D * 2.
+__device__ __forceinline__ int kv_block_bytes(int kv_type) {
+  return kv_type == 1 ? 34 : (kv_type == 2 ? 18 : 64);
+}
+__device__ __forceinline__ float kv16_to_f32(unsigned short h) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+  return f;
+}
+// Load a lane's EL consecutive f16 dims starting at e0 with the widest vector load
+// that stays aligned from f16(row + e0) (EL=8 -> 16 B, 4 -> 8 B, 2 -> 4 B, 1 -> 2 B):
+// rows are D*2 bytes and lanes start at e0*2, so EL=8/4/2 keep 16/8/4 B alignment.
+__device__ __forceinline__ void kv16_load_el(const unsigned short* __restrict__ row,
+                                             int e0, int EL, float* out) {
+  if (EL == 8) {
+    const uint4 v = *reinterpret_cast<const uint4*>(row + e0);
+    out[0] = kv16_to_f32((unsigned short)(v.x & 0xFFFFu));
+    out[1] = kv16_to_f32((unsigned short)(v.x >> 16));
+    out[2] = kv16_to_f32((unsigned short)(v.y & 0xFFFFu));
+    out[3] = kv16_to_f32((unsigned short)(v.y >> 16));
+    out[4] = kv16_to_f32((unsigned short)(v.z & 0xFFFFu));
+    out[5] = kv16_to_f32((unsigned short)(v.z >> 16));
+    out[6] = kv16_to_f32((unsigned short)(v.w & 0xFFFFu));
+    out[7] = kv16_to_f32((unsigned short)(v.w >> 16));
+  } else if (EL == 4) {
+    const uint2 v = *reinterpret_cast<const uint2*>(row + e0);
+    out[0] = kv16_to_f32((unsigned short)(v.x & 0xFFFFu));
+    out[1] = kv16_to_f32((unsigned short)(v.x >> 16));
+    out[2] = kv16_to_f32((unsigned short)(v.y & 0xFFFFu));
+    out[3] = kv16_to_f32((unsigned short)(v.y >> 16));
+  } else if (EL == 2) {
+    const unsigned int v = *reinterpret_cast<const unsigned int*>(row + e0);
+    out[0] = kv16_to_f32((unsigned short)(v & 0xFFFFu));
+    out[1] = kv16_to_f32((unsigned short)(v >> 16));
+  } else {
+    for (int e = 0; e < EL; ++e) out[e] = kv16_to_f32(row[e0 + e]);
+  }
+}
 __device__ __forceinline__ int kv_row_bytes(int kv_type, int D) {
   return kv_nblocks(D) * kv_block_bytes(kv_type);
 }
 // value i of a quantized KV row
 __device__ __forceinline__ float kv_get(int kv_type, const unsigned char* row, int i) {
+  if (kv_type == 3) return kv16_to_f32(reinterpret_cast<const unsigned short*>(row)[i]);
   const int b = i >> 5, e = i & 31;
   const unsigned char* p = row + b * kv_block_bytes(kv_type);
   const float d = half_to_float(*(const unsigned short*)p);
@@ -3202,6 +3241,24 @@ __device__ __forceinline__ float kv_get(int kv_type, const unsigned char* row, i
   const unsigned char v = p[2 + (e & 15)];
   const int q = (e < 16) ? (int)(v & 0xF) : (int)(v >> 4);
   return d * (float)(q - 8);
+}
+// f16 KV write (kv_type 3): same grid/args as kv_write (f32) but stores __half
+// rows; layout [n_kv][max_seq][D] of 2-byte values, written from f32 projections.
+extern "C" __global__ void kv_write_f16(const float* __restrict__ k,
+                                        const float* __restrict__ v,
+                                        unsigned short* __restrict__ Kc,
+                                        unsigned short* __restrict__ Vc,
+                                        const int* __restrict__ pstart, int n_kv, int D,
+                                        int max_seq) {
+  const int idx = blockIdx.x;
+  const int j = idx / n_kv, h = idx % n_kv;
+  const int pos = *pstart + j;
+  const long long dst = ((long long)h * max_seq + pos) * D;
+  const long long src = ((long long)j * n_kv + h) * D;
+  for (int d = threadIdx.x; d < D; d += blockDim.x) {
+    Kc[dst + d] = f32_to_half_bits(k[src + d]);
+    Vc[dst + d] = f32_to_half_bits(v[src + d]);
+  }
 }
 )cuda";
 
@@ -3322,6 +3379,14 @@ extern "C" __global__ void attn_tiled(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) dot += qr[e] * __ldg(kp + e);
+    } else if (kv_type == 3) {
+      const unsigned short* krow16 =
+          reinterpret_cast<const unsigned short*>(Kq + (row0 + j) * rowb);
+      float kvf[8];
+      kv16_load_el(krow16, e0, EL, kvf);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (e < EL) dot += qr[e] * kvf[e];
     } else {
       const unsigned char* krow = Kq + (row0 + j) * rowb;
       if (kv_fast) {
@@ -3369,6 +3434,14 @@ extern "C" __global__ void attn_tiled(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) acc[e] += p * __ldg(vp + e);
+    } else if (kv_type == 3) {
+      const unsigned short* vrow16 =
+          reinterpret_cast<const unsigned short*>(Vq + (row0 + j) * rowb);
+      float kvf[8];
+      kv16_load_el(vrow16, e0, EL, kvf);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (e < EL) acc[e] += p * kvf[e];
     } else {
       const unsigned char* vrow = Vq + (row0 + j) * rowb;
       if (kv_fast) {
@@ -3484,6 +3557,14 @@ extern "C" __global__ void attn_tiled_gqa(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) dot += qr[e] * __ldg(kp + e);
+    } else if (kv_type == 3) {
+      const unsigned short* krow16 =
+          reinterpret_cast<const unsigned short*>(Kq + (row0 + j) * rowb);
+      float kvf[8];
+      kv16_load_el(krow16, e0, EL, kvf);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (e < EL) dot += qr[e] * kvf[e];
     } else {
       const unsigned char* krow = Kq + (row0 + j) * rowb;
       if (kv_fast) {
@@ -3540,6 +3621,14 @@ extern "C" __global__ void attn_tiled_gqa(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) acc[e] += p * __ldg(vp + e);
+    } else if (kv_type == 3) {
+      const unsigned short* vrow16 =
+          reinterpret_cast<const unsigned short*>(Vq + (row0 + j) * rowb);
+      float kvf[8];
+      kv16_load_el(vrow16, e0, EL, kvf);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (e < EL) acc[e] += p * kvf[e];
     } else {
       const unsigned char* vrow = Vq + (row0 + j) * rowb;
       if (kv_fast) {
@@ -3897,6 +3986,14 @@ extern "C" __global__ void attn_tiled_pre(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) dot += qr[e] * __ldg(kp + e);
+    } else if (kv_type == 3) {
+      const unsigned short* krow16 =
+          reinterpret_cast<const unsigned short*>(Kq + (row0 + j) * rowb);
+      float kvf[8];
+      kv16_load_el(krow16, e0, EL, kvf);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (e < EL) dot += qr[e] * kvf[e];
     } else {
       const unsigned char* krow = Kq + (row0 + j) * rowb;
       if (kv_fast) {
@@ -3947,6 +4044,14 @@ extern "C" __global__ void attn_tiled_pre(const float* __restrict__ q,
 #pragma unroll
       for (int e = 0; e < 8; ++e)
         if (e < EL) acc[e] += p * __ldg(vp + e);
+    } else if (kv_type == 3) {
+      const unsigned short* vrow16 =
+          reinterpret_cast<const unsigned short*>(Vq + (row0 + j) * rowb);
+      float kvf[8];
+      kv16_load_el(vrow16, e0, EL, kvf);
+#pragma unroll
+      for (int e = 0; e < 8; ++e)
+        if (e < EL) acc[e] += p * kvf[e];
     } else {
       const unsigned char* vrow = Vq + (row0 + j) * rowb;
       if (kv_fast) {
