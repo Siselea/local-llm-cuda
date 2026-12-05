@@ -81,6 +81,7 @@ if [ -x ./build/test_quant.exe ]; then ./build/test_quant.exe || fail=1; else ec
 if [ -x ./build/test_cpu_moe.exe ]; then ./build/test_cpu_moe.exe || fail=1; else echo "missing build/test_cpu_moe.exe"; fail=1; fi
 if [ -x ./build/test_gemv.exe ]; then ./build/test_gemv.exe || fail=1; else echo "missing build/test_gemv.exe"; fail=1; fi
 if [ -x ./build/test_kv.exe ]; then ./build/test_kv.exe || fail=1; else echo "missing build/test_kv.exe"; fail=1; fi
+if [ -x ./build/test_kv_f16.exe ]; then ./build/test_kv_f16.exe || fail=1; else echo "missing build/test_kv_f16.exe"; fail=1; fi
 if [ -x ./build/test_kernel_bounds.exe ]; then ./build/test_kernel_bounds.exe || fail=1; else echo "missing build/test_kernel_bounds.exe"; fail=1; fi
 if [ -x ./build/test_prefill_attn_gqa.exe ]; then ./build/test_prefill_attn_gqa.exe || fail=1; else echo "missing build/test_prefill_attn_gqa.exe"; fail=1; fi
 if [ -x ./build/test_prefill_attn_gqa_quant.exe ]; then ./build/test_prefill_attn_gqa_quant.exe || fail=1; else echo "missing build/test_prefill_attn_gqa_quant.exe"; fail=1; fi
