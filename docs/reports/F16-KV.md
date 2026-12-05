@@ -76,3 +76,23 @@ pd-split 在 `DenseRunner` 里新增了 **`cuda::Event prefill_stream_ev_[2]` / 
 `test_model`/`test_decode` 等恢复 PASS；`verify.sh` 恢复 ALL GREEN。
 （此项不涉及 `runner.cpp`；prefill-fast 若愿意也可把这两个成员改为 `std::unique_ptr<cuda::Event>`
 在 `prefill_stream_activate()` 里创建，效果等价。）
+
+---
+
+## 3. P2：`attn_tiled_pre_gqa2x4` 的 f16 变体（kernels.h only）
+
+**kernel**：`attn_tiled_pre_gqa2x4_h`（追加在 `kAttnTiledPreGqa2x4Q` NVRTC 字符串内，
+该字符串已在 runner 模块列表中、且 `kKvQuantCommon` 在它之前编译，因此直接复用
+`kv16_load_el`/`kv16_to_f32`）。与 f32 `attn_tiled_pre_gqa2x4` 相同的 2  warp/query row
+× 4 行布局与完全相同的数学顺序；K/V 行从 f32 改成 f16（行 = D*2 字节，lane 的 8 维 =
+一次 16 B 对齐 load + 8×硬件 cvt），K/V DRAM 流量减半。要求 D=256、rep=8（dispatch 保证）。
+
+**测试** `tests/test_prefill_attn_gqa_f16.cpp`（build.sh/verify.sh 已接入；小 shape 合成）：
+- f16 2x4 vs f32 2x4：`rel_l2 = 1.78–1.81e-04`（< 1e-3 门），decisive-row argmax 0 翻转
+  （近 tie 行单独统计并说明）；
+- f16 2x4 vs 通用 `attn_tiled_pre` f16：`rel_l2 = 3.9e-08 ~ 6.8e-08`（同数学顺序，几乎逐位一致）；
+- **GREEN (9 checks)**。
+- **35B 大 shape 计时（M=4096）需 ~150 MB GPU，等 lead 窗口恢复后跑**
+  `./build/test_prefill_attn_gqa_f16.exe --big`（内置 f32 2x4 基线 + f16 2x4 计时 +
+  ≤65 ms 门；预期 ~51–60 ms vs f32 102 ms）。
+- 未改 `src/runner.cpp`：`kv_type==3` 时选 f16 变体的 dispatch 由 lead 在 runner 空出后统一接入。
