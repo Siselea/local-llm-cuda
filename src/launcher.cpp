@@ -439,10 +439,11 @@ int g_dpi = 96;
 
 struct Palette {
   COLORREF bg, panel, panel2, text, dim, accent, accent_dim, danger, warn, border, input_bg,
-      toggle_off, header_line;
+      toggle_off, header_line, faint;
 };
 Palette g_pal;
 bool g_dark = true;
+int g_theme_mode = 0;  // 0 follow system, 1 dark, 2 light
 int g_scroll = 0;
 int g_content_h = 0;   // total scrollable height (content coordinates)
 int g_view_h = 0;      // viewport height (client height minus bottom bar)
@@ -469,6 +470,53 @@ bool system_is_dark() {
     RegCloseKey(key);
   }
   return dark;
+}
+
+// ---------------------------------------------------------------------------
+// Persisted launcher settings (theme / window size), kept under HKCU
+// ---------------------------------------------------------------------------
+constexpr wchar_t kSettingsFile[] = L"launcher-settings.txt";
+
+std::wstring settings_path() { return join_path(g_launcher_dir, kSettingsFile); }
+
+int load_setting_int(const wchar_t* name, int fallback) {
+  const std::string raw = read_file_utf8(settings_path());
+  if (raw.empty()) return fallback;
+  const std::string key = narrow(name) + "=";
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    size_t end = raw.find('\n', pos);
+    if (end == std::string::npos) end = raw.size();
+    std::string line = raw.substr(pos, end - pos);
+    if (line.rfind(key, 0) == 0) {
+      long long v = 0;
+      if (parse_ll(widen(line.substr(key.size())), &v)) return static_cast<int>(v);
+    }
+    pos = end + 1;
+  }
+  return fallback;
+}
+
+void save_setting_int(const wchar_t* name, int value) {
+  std::string raw = read_file_utf8(settings_path());
+  const std::string key = narrow(name) + "=";
+  std::string out;
+  bool replaced = false;
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    size_t end = raw.find('\n', pos);
+    if (end == std::string::npos) end = raw.size();
+    std::string line = raw.substr(pos, end - pos);
+    if (line.rfind(key, 0) == 0) {
+      out += key + std::to_string(value) + "\n";
+      replaced = true;
+    } else if (!line.empty()) {
+      out += line + "\n";
+    }
+    pos = end + 1;
+  }
+  if (!replaced) out += key + std::to_string(value) + "\n";
+  write_file_utf8(settings_path(), out);
 }
 
 // ---------------------------------------------------------------------------
@@ -537,15 +585,15 @@ HFONT make_font(int pt, int weight) {
 void init_theme(int theme_mode) {  // 0 = follow system, 1 = dark, 2 = light
   g_dark = (theme_mode == 1) ? true : (theme_mode == 2 ? false : system_is_dark());
   if (g_dark) {
-    g_pal = {RGB(18, 20, 25),    RGB(27, 30, 37),    RGB(35, 39, 48),    RGB(235, 238, 244),
-             RGB(150, 157, 170), RGB(96, 154, 255),  RGB(58, 104, 200),  RGB(240, 104, 104),
-             RGB(236, 186, 90),  RGB(53, 59, 71),    RGB(21, 24, 30),    RGB(78, 86, 101),
-             RGB(68, 76, 92)};
+    g_pal = {RGB(11, 11, 12),     RGB(17, 17, 18),    RGB(26, 26, 28),    RGB(236, 236, 236),
+             RGB(163, 163, 163),  RGB(236, 236, 236), RGB(206, 206, 206), RGB(249, 112, 102),
+             RGB(249, 112, 102),  RGB(35, 35, 37),    RGB(17, 17, 18),    RGB(58, 58, 61),
+             RGB(35, 35, 37),     RGB(115, 115, 115)};
   } else {
-    g_pal = {RGB(246, 247, 250),  RGB(255, 255, 255),  RGB(238, 241, 246), RGB(28, 31, 38),
-             RGB(108, 114, 126),  RGB(36, 99, 220),    RGB(24, 70, 160),   RGB(196, 62, 62),
-             RGB(168, 112, 12),   RGB(215, 220, 228),  RGB(255, 255, 255), RGB(186, 192, 203),
-             RGB(226, 230, 237)};
+    g_pal = {RGB(255, 255, 255),  RGB(250, 250, 250), RGB(242, 242, 242), RGB(17, 17, 17),
+             RGB(102, 102, 102),  RGB(17, 17, 17),    RGB(51, 51, 51),    RGB(180, 35, 24),
+             RGB(180, 35, 24),    RGB(230, 230, 230), RGB(255, 255, 255), RGB(213, 213, 213),
+             RGB(230, 230, 230),  RGB(153, 153, 153)};
   }
   destroy_theme_objects();
   g_br_bg = CreateSolidBrush(g_pal.bg);
@@ -945,6 +993,13 @@ enum : int {
   IDC_MODEL_TITLE = 206,
   IDC_FOOTER = 207,
   IDC_EST_SUMMARY = 208,
+  IDC_THEME = 209,
+  IDC_TOP_TITLE = 210,
+  IDC_TOP_STATUS = 211,
+  IDC_PERF_TOGGLE = 212,
+  IDC_PERF_COUNT = 213,
+  IDC_LOG_TOGGLE = 214,
+  IDC_LOG_AREA = 215,
   // Dynamic controls of the advanced panel: IDC_ADV_BASE + option index.
   IDC_ADV_BASE = 1000,
 };
@@ -1526,6 +1581,15 @@ HWND g_auto_browser = nullptr;
 HWND g_preset_fast = nullptr;
 HWND g_preset_low = nullptr;
 HWND g_preset_bal = nullptr;
+HWND g_theme_btn = nullptr;
+HWND g_top_title = nullptr;
+HWND g_top_status = nullptr;
+HWND g_perf_toggle = nullptr;
+HWND g_perf_count = nullptr;
+HWND g_log_toggle = nullptr;
+bool g_perf_open = false;
+bool g_logs_open = false;
+std::map<HWND, bool> g_perf_defaults;
 HWND g_adv_toggle = nullptr;
 HWND g_adv_search = nullptr;
 HWND g_adv_count = nullptr;
@@ -2657,7 +2721,7 @@ bool is_checkbox_style(UINT id) {
 // buttons do not store a check state, the map does.
 
 void draw_check_marks(HDC dc, RECT box) {
-  HPEN pen = CreatePen(PS_SOLID, S(2), RGB(255, 255, 255));
+  HPEN pen = CreatePen(PS_SOLID, S(2), g_pal.bg);
   const HGDIOBJ old = SelectObject(dc, pen);
   const int x0 = box.left + (box.right - box.left) / 5;
   const int y0 = box.top + (box.bottom - box.top) / 2;
@@ -2703,7 +2767,7 @@ void draw_toggle_item(const DRAWITEMSTRUCT* dis) {
   const int knob = sh - S(4);
   const int knob_x = on ? track.right - knob - S(2) : track.left + S(2);
   RECT kr{knob_x, track.top + S(2), knob_x + knob, track.bottom - S(2)};
-  const COLORREF knob_c = enabled ? (on ? RGB(255, 255, 255) : g_pal.dim) : g_pal.dim;
+  const COLORREF knob_c = enabled ? (on ? g_pal.bg : g_pal.dim) : g_pal.dim;
   rounded_fill(dc, kr, knob / 2, knob_c, knob_c);
   RECT tr{track.right + S(10), r.top, r.right, r.bottom};
   // Enabled switches keep the normal text colour: a greyed label means the
@@ -2731,17 +2795,14 @@ void draw_button_item(const DRAWITEMSTRUCT* dis) {
   if (primary) {
     fill = disabled ? g_pal.panel2 : (pressed ? g_pal.accent_dim : g_pal.accent);
     border = fill;
-    color = disabled ? g_pal.dim : RGB(255, 255, 255);
+    color = disabled ? g_pal.dim : g_pal.bg;
   } else if (danger) {
-    fill = disabled ? g_pal.panel2 : (pressed ? RGB(190, 70, 70) : g_pal.danger);
+    fill = disabled ? g_pal.panel2 : (pressed ? g_pal.danger : g_pal.danger);
     border = fill;
     color = disabled ? g_pal.dim : RGB(255, 255, 255);
   } else {
-    fill = pressed ? g_pal.panel : g_pal.panel2;
-    border = (id == IDC_ADV_TOGGLE || id == IDC_PRESET_FAST || id == IDC_PRESET_LOWVRAM ||
-              id == IDC_PRESET_BALANCED)
-                 ? g_pal.border
-                 : g_pal.border;
+    fill = pressed ? g_pal.panel2 : g_pal.panel;
+    border = g_pal.border;
   }
   RECT rr = r;
   rr.right -= 1;
@@ -2778,12 +2839,12 @@ void draw_combo_item(const DRAWITEMSTRUCT* dis) {
       text = buf;
     }
   }
-  fill_rect(dc, r, selected ? g_pal.accent_dim : g_pal.input_bg);
+  fill_rect(dc, r, selected ? g_pal.panel2 : g_pal.input_bg);
   RECT tr = r;
   tr.left += S(6);
   tr.right -= S(6);
   draw_text(dc, text, tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-            selected ? RGB(255, 255, 255) : g_pal.text, g_font);
+            g_pal.text, g_font);
   if (dis->itemID != static_cast<UINT>(-1) && (dis->itemState & ODS_FOCUS) != 0) {
     RECT fr = r;
     DrawFocusRect(dc, &fr);
@@ -2877,8 +2938,16 @@ void create_main_controls() {
   g_host_edit = mk_edit(g_hwnd, g_ui.host, IDC_HOST_EDIT);
   g_auto_browser = mk_toggle(g_hwnd, L"启动后自动打开对话页", IDC_AUTO_BROWSER);
 
+  g_top_title = mk_static(g_hwnd, L"本地推理引擎", IDC_TOP_TITLE, Role::Normal, 0, g_font_title);
+  g_top_status = mk_static(g_hwnd, L"● 未启动", IDC_TOP_STATUS, Role::Dim, SS_RIGHT | SS_ENDELLIPSIS,
+                           g_font_small);
+  g_theme_btn = mk_button(g_hwnd, L"主题：自动", IDC_THEME);
+  g_perf_toggle = mk_button(g_hwnd, L"▸ 高级开关（展开）", IDC_PERF_TOGGLE);
+  g_perf_count = mk_static(g_hwnd, L"", IDC_PERF_COUNT, Role::Dim, SS_ENDELLIPSIS, g_font_small);
+  g_log_toggle = mk_button(g_hwnd, L"日志 / 状态", IDC_LOG_TOGGLE);
+
   g_label_adv_search = mk_static(g_hwnd, L"搜索", 0, Role::Normal, 0, g_font);
-  g_adv_toggle = mk_button(g_hwnd, L"▶ 高级：全部引擎参数（展开）", IDC_ADV_TOGGLE);
+  g_adv_toggle = mk_button(g_hwnd, L"▶ 全部引擎参数（展开）", IDC_ADV_TOGGLE);
   g_adv_count = mk_static(g_hwnd, L"", IDC_ADV_COUNT, Role::Dim, SS_ENDELLIPSIS, g_font_small);
   g_adv_search = mk_edit(g_hwnd, L"", IDC_ADV_SEARCH);
   g_footer = mk_static(g_hwnd, L"", IDC_FOOTER, Role::Dim, SS_ENDELLIPSIS, g_font_small);
@@ -2951,6 +3020,9 @@ void create_main_controls() {
   add_tip(g_preset_low, L"一组常用开关组合：KV q4_0 + GPU 专家层 0（全部走 CPU）+ ctx 4096");
   add_tip(g_preset_bal, L"一组常用开关组合：KV q8_0 + 自动放置 + ctx 8192");
   add_tip(g_adv_toggle, L"展开/收起由 engine.exe serve --print-config --json 动态生成的全部高级参数");
+  add_tip(g_theme_btn, L"切换主题：跟随系统 → 暗色 → 亮色，选择会记住");
+  add_tip(g_perf_toggle, L"展开/收起常用性能开关；收起的标题会显示已修改项数");
+  add_tip(g_log_toggle, L"展开/收起状态与最近日志（不会打开外部日志文件）");
   add_tip(g_adv_search, L"按配置键 / CLI 名 / 说明过滤高级参数");
   add_tip(g_start, L"启动 engine.exe serve（命令行与日志见 window 下方状态区）");
   add_tip(g_stop, L"POST /shutdown 让引擎优雅退出；超时则终止该子进程");
@@ -2970,6 +3042,14 @@ void create_all_controls() {
   if (g_adv_search != nullptr) ShowWindow(g_adv_search, SW_HIDE);
   if (g_label_adv_search != nullptr) ShowWindow(g_label_adv_search, SW_HIDE);
   if (g_preset_note != nullptr) ShowWindow(g_preset_note, SW_HIDE);
+  if (g_label_presets != nullptr) ShowWindow(g_label_presets, SW_HIDE);
+  // Performance switches start collapsed (the compact title row is shown instead).
+  {
+    HWND perf[] = {g_ssd_toggle, g_dev_route, g_layer_graph, g_cpu_int8, g_win_prio,
+                   g_thinking_len, g_vram_auto, g_win_affinity, g_threads_combo,
+                   g_threads_hint, g_ssd_note, g_vram_auto_warn, g_label_threads};
+    for (HWND h : perf) if (h != nullptr) ShowWindow(h, SW_HIDE);
+  }
   update_schema_info();
   write_ui_map();
 }
@@ -3101,10 +3181,21 @@ void apply_preset(int kind) {
 // ---------------------------------------------------------------------------
 // Status / buttons / args summary
 // ---------------------------------------------------------------------------
+void update_top_status() {
+  if (g_top_status == nullptr) return;
+  std::wstring text;
+  if (g_running) text = L"● 运行中 · 端口 " + wnum(g_running_port > 0 ? g_running_port : g_ui.port);
+  else if (g_starting) text = L"● 启动中…";
+  else text = L"● 未启动";
+  SetWindowTextW(g_top_status, text.c_str());
+  set_label_role(g_top_status, g_running || g_starting ? Role::Normal : Role::Dim);
+}
+
 void update_status_message(const std::wstring& text, Role role) {
   if (g_status == nullptr) return;
   SetWindowTextW(g_status, text.c_str());
   set_label_role(g_status, role);
+  update_top_status();
 }
 
 void update_url_line() {
@@ -3120,6 +3211,33 @@ void update_url_line() {
   }
 }
 
+int perf_changed_count() {
+  int n = 0;
+  for (const auto& kv : g_perf_defaults)
+    if (toggle_is_on(kv.first) != kv.second) ++n;
+  return n;
+}
+
+void update_perf_count() {
+  if (g_perf_count == nullptr) return;
+  const int n = perf_changed_count();
+  const std::wstring text = g_perf_open ? (L"已展开 · " + wnum(n) + L" 项已改")
+                                        : (L"高级开关 · " + wnum(n) + L" 项已改");
+  SetWindowTextW(g_perf_count, text.c_str());
+  if (g_perf_toggle != nullptr) {
+    SetWindowTextW(g_perf_toggle, g_perf_open ? L"▾ 收起高级开关" : L"▸ 高级开关（展开）");
+    InvalidateRect(g_perf_toggle, nullptr, TRUE);
+  }
+}
+
+void snapshot_perf_defaults() {
+  g_perf_defaults.clear();
+  HWND toggles[] = {g_ssd_toggle, g_dev_route, g_layer_graph, g_cpu_int8,
+                    g_win_prio, g_thinking_len, g_vram_auto, g_win_affinity};
+  for (HWND h : toggles) if (h != nullptr) g_perf_defaults[h] = toggle_is_on(h);
+  update_perf_count();
+}
+
 void update_buttons_state() {
   const bool has_model = !current_model_path().empty();
   if (g_start != nullptr)
@@ -3131,6 +3249,8 @@ void update_buttons_state() {
                  (!g_running && !g_starting && !model_scan_running()) ? TRUE : FALSE);
   if (g_model_combo != nullptr)
     EnableWindow(g_model_combo, (!g_running && !g_starting) ? TRUE : FALSE);
+  update_top_status();
+  update_perf_count();
 }
 
 void update_args_summary() {
@@ -3142,6 +3262,7 @@ void update_args_summary() {
                                   spec.cfg_path;
     SetWindowTextW(g_log_info, log_line.c_str());
   }
+  update_perf_count();
 }
 
 void persist_effective_args() {
@@ -3154,6 +3275,7 @@ void persist_effective_args() {
   if (g_args_summary != nullptr) {
     SetWindowTextW(g_args_summary, (L"启动参数：" + spec.summary).c_str());
   }
+  update_perf_count();
 }
 
 // ---------------------------------------------------------------------------
@@ -3516,36 +3638,67 @@ constexpr int kMarginPx = 24;
 constexpr int kBarHeightPx = 176;
 
 int g_bar_h = 0;
+int g_topbar_h = 0;
 bool g_scroll_visible = false;
 // 1px frames drawn by the parent around the borderless edit boxes (content coords)
 std::vector<RECT> g_edit_frames;
 std::vector<RECT> g_slider_frames;
 
+void layout_top() {
+  const int M = S(kMarginPx);
+  g_topbar_h = S(58);
+  if (g_top_title != nullptr)
+    MoveWindow(g_top_title, M + S(38), S(12), S(220), S(28), TRUE);
+  const int themeW = S(92);
+  const int themeX = g_client_w - M - themeW;
+  if (g_theme_btn != nullptr) MoveWindow(g_theme_btn, themeX, S(14), themeW, S(30), TRUE);
+  if (g_top_status != nullptr)
+    MoveWindow(g_top_status, std::max(M + S(260), themeX - S(230)), S(18), S(220), S(22), TRUE);
+}
+
 int layout_bottom() {
   const int M = S(kMarginPx);
-  g_bar_h = S(kBarHeightPx);
+  const int action_h = g_logs_open ? S(186) : S(64);
+  g_bar_h = action_h;
   const int barTop = g_client_h - g_bar_h;
-  g_view_h = barTop;
-  const int btnY = barTop + S(14);
+  g_view_h = std::max(1, barTop - g_topbar_h);
   const int btnH = S(38);
-  int x = M;
-  auto place = [&](HWND h, int w) {
-    if (h != nullptr) MoveWindow(h, x, btnY, w, btnH, TRUE);
-    x += w + S(10);
+  const int btnY = barTop + S(12);
+  auto place = [&](HWND h, int x, int w, int hh = 0) {
+    if (h == nullptr) return;
+    const int height = hh > 0 ? hh : btnH;
+    MoveWindow(h, x, btnY + (btnH - height), w, height, TRUE);
   };
-  place(g_start, S(112));
-  place(g_stop, S(96));
-  place(g_open_page, S(136));
-  place(g_open_log, S(112));
-  const int lineX = M;
-  const int lineW = g_client_w - 2 * M;
-  if (g_status != nullptr) MoveWindow(g_status, lineX, btnY + btnH + S(10), lineW, S(24), TRUE);
-  if (g_url != nullptr) MoveWindow(g_url, lineX, btnY + btnH + S(36), lineW, S(20), TRUE);
-  if (g_log_info != nullptr) MoveWindow(g_log_info, lineX, btnY + btnH + S(58), lineW, S(18), TRUE);
-  if (g_args_summary != nullptr)
-    MoveWindow(g_args_summary, lineX, btnY + btnH + S(78), lineW, S(18), TRUE);
-  if (g_schema_info != nullptr)
-    MoveWindow(g_schema_info, lineX, btnY + btnH + S(98), lineW, S(18), TRUE);
+  int x = M;
+  place(g_start, x, S(112), S(38)); x += S(122);
+  place(g_preset_fast, x, S(86), S(30)); x += S(92);
+  place(g_preset_low, x, S(104), S(30)); x += S(110);
+  place(g_preset_bal, x, S(86), S(30)); x += S(96);
+  place(g_stop, x, S(72), S(30)); x += S(78);
+  place(g_open_page, x, S(116), S(30)); x += S(122);
+  place(g_open_log, x, S(90), S(30)); x += S(96);
+  place(g_log_toggle, x, S(96), S(30));
+  if (g_logs_open) {
+    const int lineX = M;
+    const int lineW = g_client_w - 2 * M;
+    int ly = barTop + S(60);
+    auto showline = [&](HWND h, int hh) {
+      if (h == nullptr) return;
+      ShowWindow(h, SW_SHOW);
+      MoveWindow(h, lineX, ly, lineW, hh, TRUE);
+      ly += hh + S(3);
+    };
+    showline(g_status, S(22));
+    showline(g_url, S(18));
+    showline(g_log_info, S(18));
+    showline(g_args_summary, S(18));
+    showline(g_schema_info, S(18));
+  } else {
+    HWND lines[] = {g_status, g_url, g_log_info, g_args_summary, g_schema_info};
+    for (HWND h : lines) if (h != nullptr) ShowWindow(h, SW_HIDE);
+  }
+  if (g_log_toggle != nullptr)
+    SetWindowTextW(g_log_toggle, g_logs_open ? L"收起日志" : L"日志 / 状态");
   return barTop;
 }
 
@@ -3567,11 +3720,11 @@ int layout_content(bool apply, bool scroll_visible) {
   };
   auto place = [&](HWND h, int px, int py, int w, int hh) {
     if (!apply || h == nullptr) return;
-    const int top = py - g_scroll;
+    const int top = g_topbar_h + py - g_scroll;
     const int height = std::max(1, hh);
     // Child windows are not clipped to the scroll viewport by Windows, so hide
     // whatever is outside it instead of letting it paint over the bottom bar.
-    const bool visible = (top + height > 0) && (top < g_view_h);
+    const bool visible = (top + height > g_topbar_h) && (top < g_topbar_h + g_view_h);
     if (!visible) {
       ShowWindow(h, SW_HIDE);
       return;
@@ -3636,43 +3789,52 @@ int layout_content(bool apply, bool scroll_visible) {
     y += S(22) + S(18);
   }
 
-  // ---- 性能开关 ----
-  header(L"性能开关", L"每个开关都注明引擎参数名；悬停查看引擎原始说明");
+  // ---- 性能开关（默认折叠） ----
+  header(L"性能开关", L"常用引擎开关；展开后修改会即时写入启动参数");
   {
+    const int countW = S(240);
+    show(g_perf_toggle, true);
+    show(g_perf_count, true);
+    place(g_perf_toggle, M, y, contentW - countW - S(8), S(32));
+    place(g_perf_count, M + contentW - countW, y + S(6), countW, S(22));
+    y += S(32) + S(8);
     const int labelW = S(140);
-    const int rowH = S(26);
-    place(g_label_threads, M, y + S(3), labelW, S(22));
-    place(g_threads_combo, M + labelW, y, S(190), rowH);
-    place(g_threads_hint, M + labelW + S(200), y + S(4), contentW - labelW - S(200), S(22));
-    y += rowH + S(10);
-
+    const int rowH = S(28);
+    show(g_label_threads, g_perf_open);
+    show(g_threads_combo, g_perf_open);
+    show(g_threads_hint, g_perf_open);
+    if (g_perf_open) {
+      place(g_label_threads, M, y + S(4), labelW, S(22));
+      place(g_threads_combo, M + labelW, y, S(190), rowH);
+      place(g_threads_hint, M + labelW + S(200), y + S(5), contentW - labelW - S(200), S(22));
+      y += rowH + S(10);
+    }
     const int gap = S(16);
     const int cellW = (contentW - gap) / 2;
-    const int cellH = S(32);
-    HWND toggles[] = {g_ssd_toggle, g_dev_route,   g_layer_graph,
-                      g_cpu_int8,   g_win_prio,    g_thinking_len,
-                      g_vram_auto,  g_win_affinity};
-    const int toggle_count = static_cast<int>(sizeof(toggles) / sizeof(toggles[0]));
-    for (int i = 0; i < toggle_count; ++i) {
-      const int col = i % 2, row = i / 2;
-      place(toggles[i], M + col * (cellW + gap), y + row * cellH, cellW, S(28));
+    const int cellH = S(34);
+    HWND toggles[] = {g_ssd_toggle, g_dev_route, g_layer_graph, g_cpu_int8,
+                      g_win_prio,   g_thinking_len, g_vram_auto, g_win_affinity};
+    for (HWND h : toggles) show(h, g_perf_open);
+    if (g_perf_open) {
+      for (int i = 0; i < 8; ++i) {
+        const int col = i % 2, row = i / 2;
+        place(toggles[i], M + col * (cellW + gap), y + row * cellH, cellW, S(30));
+      }
+      y += 4 * cellH;
+      show(g_vram_auto_warn, g_ui.vram_auto_layers);
+      if (g_ui.vram_auto_layers) {
+        place(g_vram_auto_warn, M, y, contentW, S(20));
+        y += S(22);
+      }
+      show(g_ssd_note, true);
+      place(g_ssd_note, M, y, contentW, S(22));
+      y += S(24);
+    } else {
+      show(g_vram_auto_warn, false);
+      show(g_ssd_note, false);
     }
-    y += ((toggle_count + 1) / 2) * cellH;
-    // Red risk note: only while the opt-in VRAM auto-layer promotion is ON.
-    show(g_vram_auto_warn, g_ui.vram_auto_layers);
-    if (g_ui.vram_auto_layers) {
-      place(g_vram_auto_warn, M, y, contentW, S(20));
-      y += S(20) + S(4);
-    }
-    place(g_ssd_note, M, y, contentW, S(22));
-    y += S(22) + S(10);
-
-    place(g_label_presets, M, y + S(4), labelW, S(22));
-    place(g_preset_fast, M + labelW, y, S(96), S(28));
-    place(g_preset_low, M + labelW + S(106), y, S(112), S(28));
-    place(g_preset_bal, M + labelW + S(228), y, S(96), S(28));
-    place(g_preset_note, M + labelW + S(336), y + S(4), contentW - labelW - S(336), S(22));
-    y += S(28) + S(18);
+    show(g_preset_note, false);
+    y += S(10);
   }
 
   // ---- 服务 ----
@@ -3689,7 +3851,7 @@ int layout_content(bool apply, bool scroll_visible) {
 
   // ---- 高级（可折叠，schema 驱动） ----
   {
-    header(L"高级", L"由 engine.exe serve --print-config --json 动态生成；改动写入 launcher-engine.cfg");
+    header(L"全部引擎参数", L"由 engine.exe serve --print-config --json 动态生成；改动写入 launcher-engine.cfg");
     const int toggleW = S(470);
     show(g_adv_toggle, true);
     place(g_adv_toggle, M, y, toggleW, S(32));
@@ -3755,6 +3917,7 @@ void layout() {
   GetClientRect(g_hwnd, &rc);
   g_client_w = rc.right;
   g_client_h = rc.bottom;
+  layout_top();
   layout_bottom();
   bool scroll = g_scroll_visible;
   int height = 0;
@@ -3806,32 +3969,45 @@ void paint_root(HDC dc) {
   GetClientRect(g_hwnd, &rc);
   FillRect(dc, &rc, g_br_bg);
   const int M = S(kMarginPx);
+  const int topbar = g_topbar_h;
+  const int barTop = g_client_h - g_bar_h;
   const int contentW = g_client_w - 2 * M - (g_scroll_visible ? S(20) : 0);
+
+  // top bar
+  RECT top{0, 0, g_client_w, topbar};
+  FillRect(dc, &top, g_br_bg);
+  hline(dc, 0, g_client_w, topbar - 1, g_pal.border);
+  // monogram mark + local dot
+  RECT mark{M, S(15), M + S(26), S(41)};
+  rounded_fill(dc, mark, S(7), g_pal.accent, g_pal.accent);
+  draw_text(dc, L"本", RECT{mark.left, mark.top, mark.right, mark.bottom},
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE, g_pal.bg, g_font_bold);
+
+  // content panel
+  RECT content{0, topbar, g_client_w, barTop};
+  FillRect(dc, &content, g_br_panel);
+
   for (const auto& h : g_painted) {
-    const int y = h.y - g_scroll;
-    if (y + h.h < 0 || y > g_view_h) continue;
-    RECT accent{M, y + S(9), M + S(3), y + S(27)};
-    fill_rect(dc, accent, g_pal.accent);
-    draw_text(dc, h.title, RECT{M + S(12), y + S(2), M + S(400), y + S(32)},
-              DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_pal.text, g_font_title);
+    const int y = topbar + h.y - g_scroll;
+    if (y + h.h < topbar || y > barTop) continue;
+    draw_text(dc, h.title, RECT{M, y + S(2), M + S(400), y + S(30)},
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE, g_pal.text, g_font_bold);
     if (!h.hint.empty()) {
-      RECT tr{M + S(220), y + S(8), M + contentW, y + S(28)};
+      RECT tr{M + S(220), y + S(6), M + contentW, y + S(28)};
       draw_text(dc, h.hint, tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                g_pal.dim, g_font_small);
+                g_pal.faint, g_font_small);
     }
-    hline(dc, M, M + contentW, y + S(31), g_pal.border);
+    hline(dc, M, M + contentW, y + h.h - S(2), g_pal.border);
   }
   // borderless edit boxes: 1px rounded frame drawn by the parent
   for (const RECT& fr : g_edit_frames) {
-    if (fr.bottom < 0 || fr.top > g_view_h) continue;
-    rounded_fill(dc, fr, S(4), g_pal.bg, g_pal.border);
+    if (fr.bottom < topbar || fr.top > barTop) continue;
+    rounded_fill(dc, fr, S(5), g_pal.bg, g_pal.border);
   }
-  const int barTop = g_client_h - g_bar_h;
+  // bottom action bar
   RECT bar{0, barTop, g_client_w, g_client_h};
-  FillRect(dc, &bar, g_br_panel);
+  FillRect(dc, &bar, g_br_bg);
   hline(dc, 0, g_client_w, barTop, g_pal.border);
-  RECT accentLine{0, barTop, S(3), g_client_h};
-  fill_rect(dc, accentLine, g_pal.accent);
 }
 
 // ---------------------------------------------------------------------------
@@ -4374,6 +4550,28 @@ void apply_font_to_control(HWND h, int pt) {
   SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE);
 }
 
+void update_theme_button() {
+  if (g_theme_btn == nullptr) return;
+  const wchar_t* label = g_theme_mode == 1 ? L"主题：暗色" : (g_theme_mode == 2 ? L"主题：亮色" : L"主题：自动");
+  SetWindowTextW(g_theme_btn, label);
+}
+
+void cycle_theme() {
+  g_theme_mode = (g_theme_mode + 1) % 3;
+  init_theme(g_theme_mode);
+  for (const auto& kv : g_ctrl_font_pt) apply_font_to_control(kv.first, kv.second);
+  HWND combos[] = {g_kv_combo, g_model_combo, g_threads_combo};
+  for (HWND h : combos)
+    if (h != nullptr) SetWindowTheme(h, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+  if (g_hwnd != nullptr) set_dark_title_bar(g_hwnd);
+  update_theme_button();
+  save_setting_int(L"Theme", g_theme_mode);
+  InvalidateRect(g_hwnd, nullptr, TRUE);
+  if (g_hwnd != nullptr) RedrawWindow(g_hwnd, nullptr, nullptr,
+                                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+  layout();
+}
+
 // ---------------------------------------------------------------------------
 // Command handling helpers
 // ---------------------------------------------------------------------------
@@ -4595,6 +4793,22 @@ void on_command(int id, int code, HWND ctrl) {
     case IDC_PRESET_FAST: apply_preset(0); return;
     case IDC_PRESET_LOWVRAM: apply_preset(1); return;
     case IDC_PRESET_BALANCED: apply_preset(2); return;
+    case IDC_THEME:
+      if (code == BN_CLICKED) cycle_theme();
+      return;
+    case IDC_PERF_TOGGLE:
+      if (code == BN_CLICKED) {
+        g_perf_open = !g_perf_open;
+        update_perf_count();
+        layout();
+      }
+      return;
+    case IDC_LOG_TOGGLE:
+      if (code == BN_CLICKED) {
+        g_logs_open = !g_logs_open;
+        layout();
+      }
+      return;
     case IDC_ADV_TOGGLE: {
       g_ui.advanced_open = !g_ui.advanced_open;
       SetWindowTextW(g_adv_toggle,
@@ -4637,6 +4851,8 @@ void on_command(int id, int code, HWND ctrl) {
 // ---------------------------------------------------------------------------
 // Window procedure
 // ---------------------------------------------------------------------------
+void save_launcher_state(HWND hwnd);
+
 bool is_bottom_bar_control(HWND h) {
   return h == g_status || h == g_url || h == g_log_info || h == g_args_summary ||
          h == g_schema_info;
@@ -4649,6 +4865,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       set_dark_title_bar(hwnd);
       init_tooltips(hwnd);
       create_all_controls();
+      update_theme_button();
       layout();
       return 0;
     }
@@ -4677,7 +4894,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       HWND ctl = reinterpret_cast<HWND>(lp);
       SetBkMode(dc, TRANSPARENT);
       SetTextColor(dc, role_color(role_of(ctl)));
-      return reinterpret_cast<LRESULT>(is_bottom_bar_control(ctl) ? g_br_panel : g_br_bg);
+      if (ctl == g_top_title || ctl == g_top_status) return reinterpret_cast<LRESULT>(g_br_bg);
+      return reinterpret_cast<LRESULT>(is_bottom_bar_control(ctl) ? g_br_bg : g_br_panel);
     }
     case WM_CTLCOLOREDIT:
     case WM_CTLCOLORLISTBOX: {
@@ -4805,11 +5023,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (rc != IDYES) return 0;
         stop_engine();
       }
+      save_launcher_state(hwnd);
       DestroyWindow(hwnd);
       return 0;
     }
     case WM_DESTROY:
       if (g_proc != nullptr) stop_engine();
+      save_launcher_state(hwnd);
       KillTimer(hwnd, 1);
       PostQuitMessage(0);
       return 0;
@@ -4838,6 +5058,17 @@ std::wstring find_engine() {
   return std::wstring();
 }
 
+
+void save_launcher_state(HWND hwnd) {
+  if (hwnd == nullptr) return;
+  RECT rc{};
+  if (GetWindowRect(hwnd, &rc)) {
+    save_setting_int(L"WindowWidth", std::max(980, static_cast<int>(rc.right - rc.left)));
+    save_setting_int(L"WindowHeight", std::max(720, static_cast<int>(rc.bottom - rc.top)));
+  }
+  save_setting_int(L"Theme", g_theme_mode);
+}
+
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
@@ -4846,6 +5077,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   if (g_dpi < 72 || g_dpi > 480) g_dpi = 96;
 
   int theme_mode = 0;  // 0 follow system, 1 dark, 2 light
+  bool theme_from_cli = false;
   int autostart = 0;
   int cli_port = 0;
   int cli_ctx = -1;
@@ -4866,6 +5098,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
       if (v == L"dark") theme_mode = 1;
       else if (v == L"light") theme_mode = 2;
       else theme_mode = 0;
+      theme_from_cli = true;
+      g_theme_mode = theme_mode;
     } else if (a == L"--autostart") {
       const std::wstring v = next(L"--autostart");
       long long n = 0;
@@ -4894,6 +5128,10 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   g_ui_map_path = join_path(g_launcher_dir, L"launcher-ui-map.json");
   g_effective_args_path = join_path(g_launcher_dir, L"launcher-effective-args.txt");
   g_engine = file_exists(cli_engine) ? cli_engine : find_engine();
+  if (!theme_from_cli) {
+    theme_mode = load_setting_int(L"Theme", 0);
+    g_theme_mode = theme_mode;
+  }
 
   init_theme(theme_mode);
   load_schema();
@@ -4921,7 +5159,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   wc.lpszClassName = kAppClass;
   if (RegisterClassExW(&wc) == 0) return 1;
 
-  const int width = S(1080), height = S(880);
+  int width = load_setting_int(L"WindowWidth", 0);
+  int height = load_setting_int(L"WindowHeight", 0);
+  if (width < 980 || height < 720) { width = S(1080); height = S(880); }
+  width = std::min(width, GetSystemMetrics(SM_CXSCREEN) - 40);
+  height = std::min(height, GetSystemMetrics(SM_CYSCREEN) - 40);
   const int x = (GetSystemMetrics(SM_CXSCREEN) - width) / 2;
   const int y = (GetSystemMetrics(SM_CYSCREEN) - height) / 2;
   // WS_EX_COMPOSITED double-buffers the whole page (parent + child controls)
@@ -4937,6 +5179,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   UpdateWindow(hwnd);
 
   sync_controls_from_state();
+  snapshot_perf_defaults();
   update_schema_info();
   update_buttons_state();
   update_args_summary();
