@@ -1377,6 +1377,10 @@ void dump();
 }
 
 DenseRunner::~DenseRunner() {
+  if (prefill_stream_copy_) {
+    cuda::destroy_stream(prefill_stream_copy_);
+    prefill_stream_copy_ = nullptr;
+  }
   if (cuda::capturing_active())
     std::fprintf(stderr, "[cuda] WARN capture still open at shutdown\n");
   cuda::kprof_dump();
@@ -2788,10 +2792,16 @@ void DenseRunner::run_pipeline(int n, int start_pos, bool last_row_only) {
     const long long layer_lc0 = cuda::g_launch_calls;
     const double layer_lm0 = cuda::g_launch_ms;
     const double layer_act0 = g_prof_active_ms;
+    const bool streamed_here = prefill_stream_active_ && prefill_stream_begin_layer(l);
     run_layer(l, n, start_pos);
+    if (streamed_here) prefill_stream_end_layer();
     {
       static const bool kLayerMs = ENGINE_ENV_ON("ENGINE_DBG_LAYERMS");
-      if (kLayerMs && n <= 2) {
+      // PD-split spike: per-layer prefill timing (n = rows of the prefill chunk).  The
+      // historical ENGINE_DBG_LAYERMS is decode-only (n <= 2), so a streaming design has
+      // no prefill per-layer numbers without this.
+      static const bool kPrefillLayerMs = ENGINE_ENV_ON("ENGINE_DBG_PREFILL_LAYERMS");
+      if ((kLayerMs && n <= 2) || kPrefillLayerMs) {
         const bool layer_cpu = layers_[l].is_moe && layers_[l].cpu_begin == 0 &&
                                ir_.moe.n_expert > 0;
         std::fprintf(stderr,
@@ -3105,7 +3115,13 @@ std::vector<float> DenseRunner::forward_impl(const std::vector<int>& tokens, int
       cuda::stream_sync();
       prof_ev0_->record();
     }
+    // Streaming prefill is only meaningful as a single pass (one upload per layer):
+    // require the prompt to fit the activation row cap (--prefill-rows).
+    const bool stream_here =
+        prefill_stream_gpu_ && n > 1 && n <= static_cast<int>(rows_);
+    if (stream_here) prefill_stream_activate();
     run_pipeline(n, start_pos, last_row_only);
+    if (stream_here) prefill_stream_deactivate();
     if (kProfK && n == 1 && ++kProfToken >= 4)
       cuda::kprof_add_wall(std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - kProfT0).count());
@@ -4168,6 +4184,45 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       std::fprintf(stderr, "[dbg]   gpu e=%d sum=%.6f\n", e, s2);
     }
   }
+  // ---- streaming debug: compare a streamed layer's GPU experts with the CPU path ----
+  if (prefill_stream_active_ && prefill_stream_installed_ == layer &&
+      ENGINE_ENV_ON("ENGINE_PFSTREAM_VERIFY") && !L.h_gate_bytes.empty()) {
+    cuda::stream_sync();
+    const size_t n_elems = static_cast<size_t>(n_tokens) * hidden_;
+    std::vector<float> hn_host(n_elems), ref(n_elems, 0.f), gpu_out(n_elems);
+    hn_.download(hn_host.data(), n_elems * 4);
+    xout_.download(gpu_out.data(), n_elems * 4);
+    const int inter = expert_inter_;
+    const std::size_t g_slab = static_cast<std::size_t>(inter) * hidden_ / L.h_be_g * L.h_bb_g;
+    const std::size_t u_slab = static_cast<std::size_t>(inter) * hidden_ / L.h_be_u * L.h_bb_u;
+    const std::size_t d_slab = static_cast<std::size_t>(hidden_) * inter / L.h_be_d * L.h_bb_d;
+    std::vector<const unsigned char*> ag, au, ad;
+    std::vector<int> atok;
+    std::vector<float> aw;
+    for (int e = 0; e < ne; ++e) {
+      for (int kk = exp_off[static_cast<size_t>(e)]; kk < exp_off[static_cast<size_t>(e) + 1];
+           ++kk) {
+        ag.push_back(L.h_gate_bytes.data() + static_cast<std::size_t>(e) * g_slab);
+        au.push_back(L.h_up_bytes.data() + static_cast<std::size_t>(e) * u_slab);
+        ad.push_back(L.h_down_bytes.data() + static_cast<std::size_t>(e) * d_slab);
+        atok.push_back(all_idx[static_cast<std::size_t>(kk)]);
+        aw.push_back(all_w[static_cast<std::size_t>(kk)]);
+      }
+    }
+    if (!atok.empty())
+      cpu::moe_forward_mt(L.h_type_g, ag.data(), L.h_type_u, au.data(), L.h_type_d, ad.data(),
+                          atok.data(), aw.data(), static_cast<int>(atok.size()), n_tokens,
+                          hidden_, inter, hn_host.data(), ref.data());
+    double num = 0, den = 0, mx = 0;
+    for (size_t i = 0; i < n_elems; ++i) {
+      const double d = static_cast<double>(gpu_out[i]) - ref[i];
+      num += d * d;
+      den += static_cast<double>(ref[i]) * ref[i];
+      if (std::fabs(d) > mx) mx = std::fabs(d);
+    }
+    std::fprintf(stderr, "[pfverify] layer %d rel_l2=%.3e max=%.3e (n=%d experts=%zu)\n",
+                 layer, std::sqrt(num / std::max(den, 1e-30)), mx, n_tokens, atok.size());
+  }
   if (kDebug) {
     std::vector<float> chk(static_cast<size_t>(n_tokens) * hidden_);
     cuda::stream_sync();
@@ -4576,7 +4631,7 @@ void DenseRunner::matmul(const QTensor& w, int n_tokens, cuda::Buffer& in, cuda:
         const int rows = std::min(slab_rows, w.n_out - r0);
         const long long blk0 = static_cast<long long>(r0) * nb_row;
         const long long nblk = static_cast<long long>(rows) * nb_row;
-        void* ps = static_cast<unsigned char*>(w.data.data()) + blk0 * w.block_bytes;
+        void* ps = const_cast<unsigned char*>(w.data_ptr()) + blk0 * w.block_bytes;
         void* po = dequant_scratch_.data();
         long long nb = nblk;
         void* a[] = {&ps, &po, &nb};
@@ -4610,9 +4665,9 @@ void DenseRunner::matmul(const QTensor& w, int n_tokens, cuda::Buffer& in, cuda:
   static const bool use_quant_gemm = use_quant_gemm_;
   if (use_quant_gemm && n_tokens > 1 && k_quantgemm_ &&
       (w.type == "Q8_0" || w.type == "Q4_K" || w.type == "Q5_K")) {
-    const long long row_bytes = w.data.size() / w.n_out;
+    const long long row_bytes = static_cast<long long>(w.data_bytes()) / w.n_out;
     void* pa = in.data();
-    void* pw = w.data.data();
+    void* pw = const_cast<unsigned char*>(w.data_ptr());
     void* pc = out.data();
     int m = n_tokens, nn = w.n_out, kk = w.n_in, ty = w.type == "Q8_0" ? 3 : (w.type == "Q4_K" ? 0 : 1);
     long long rb = row_bytes;
@@ -4664,7 +4719,7 @@ void DenseRunner::matmul(const QTensor& w, int n_tokens, cuda::Buffer& in, cuda:
     const int rows = std::min(slab_rows, w.n_out - r0);
     const long long blk0 = static_cast<long long>(r0) * nb_row;
     const long long nblk = static_cast<long long>(rows) * nb_row;
-    void* ps = static_cast<unsigned char*>(w.data.data()) + blk0 * w.block_bytes;
+    void* ps = const_cast<unsigned char*>(w.data_ptr()) + blk0 * w.block_bytes;
     void* po = dequant_scratch_.data();
     long long nb = nblk;
     void* args[] = {&ps, &po, &nb};
@@ -4726,7 +4781,7 @@ GemvParams DenseRunner::gemv_params(const QTensor& w) const {
 
 void DenseRunner::run_gemv_plan(const GemvChoice& c, const QTensor& w, cuda::Buffer& in,
                                 cuda::Buffer& out) {
-  void* pw = w.data.data();
+  void* pw = const_cast<unsigned char*>(w.data_ptr());
   void* px = in.data();
   void* py = out.data();
   int nin = w.n_in, nout = w.n_out;
@@ -4967,7 +5022,8 @@ int DenseRunner::calibrate_kernels(bool verbose) {
       const double total_ms =
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
       const double ms = total_ms / iters;
-      const double gbs = ms > 0 ? (static_cast<double>(w.data.size()) / 1e9) / (ms / 1000.0) : 0.0;
+      const double gbs =
+          ms > 0 ? (static_cast<double>(w.data_bytes()) / 1e9) / (ms / 1000.0) : 0.0;
       if (verbose)
         std::fprintf(stderr, "  %-18s split=%d %8.4f ms %7.1f GB/s%s\n",
                      gemv_plan_name(c.plan), c.split, ms, gbs, ms < best_ms ? "  *" : "");
@@ -5049,6 +5105,17 @@ void DenseRunner::load_config_snapshot() {
   if (attn_gqa_min_ctx_ < 0) attn_gqa_min_ctx_ = 0;
   prefill_f16_acc_ = cfg.get_bool("prefill_f16_acc");
   prefill_graph_ = cfg.get_bool("prefill_graph");
+  // Prefill expert streaming (prototype): single-pass prefill with the CPU-resident
+  // experts streamed through a VRAM staging arena.  Env-only for now; the flag must
+  // never change the default path.
+  prefill_stream_gpu_ = ENGINE_ENV_ON("ENGINE_PREFILL_STREAM_GPU");
+  if (prefill_stream_gpu_) {
+    // The layer loop performs host-side copies/prefetch; a chunk graph would freeze that
+    // sequence.  The dense f32 mirror is not needed by this path either.
+    prefill_graph_ = false;
+    prefill_f32_ = false;
+    std::fprintf(stderr, "[pfstream] prefill expert streaming enabled\n");
+  }
   prefill_logits_rows_ = static_cast<int>(cfg.get_int("prefill_logits_rows"));
   layer_graph_ = cfg.get_bool("layer_graph");
   mla_attn_graph_ = cfg.get_bool("mla_attn_graph");
@@ -5582,6 +5649,195 @@ void DenseRunner::run_mla_attention(int layer, int n_tokens, int start_pos) {
     void* args[] = {&pa, &pb, &total};
     cuda::launch(k_add_, static_cast<int>((total + 255) / 256), 1, 1, 256, 1, 1, 0, args);
   }
+}
+
+// ======================= prefill expert streaming (prototype) ===============
+// Streams the host-resident experts of every CPU-placed MoE layer through a shared VRAM
+// staging arena so a single-pass prefill runs those layers entirely on the GPU.  Weight
+// bytes are copied verbatim (still quantized), so the GPU kernels see exactly the same
+// slabs as a GPU-resident layer.
+void DenseRunner::prefill_stream_activate() {
+  if (prefill_stream_active_ || ir_.moe.n_expert <= 0) return;
+  const int ne = ir_.moe.n_expert;
+  prefill_stream_layers_.clear();
+  for (int l = 0; l < ir_.n_layer; ++l) {
+    const LayerW& L = layers_[static_cast<size_t>(l)];
+    if (L.is_moe && L.cpu_begin == 0 && !L.h_gate_bytes.empty() && !L.h_up_bytes.empty() &&
+        !L.h_down_bytes.empty())
+      prefill_stream_layers_.push_back(l);
+  }
+  if (const char* lim = ENGINE_ENV_STR("ENGINE_PREFILL_STREAM_LAYERS")) {
+    const int n = std::atoi(lim);
+    if (n >= 0 && n < static_cast<int>(prefill_stream_layers_.size()))
+      prefill_stream_layers_.resize(static_cast<size_t>(n));
+  }
+  if (prefill_stream_layers_.empty()) return;
+  // Expert slabs differ per layer on mixed-quant models (35B: Q4_K and Q6_K layers), so
+  // record every layer's slab sizes and size the staging buffers for the largest layout.
+  prefill_stream_layer_bytes_.clear();
+  for (int l : prefill_stream_layers_) {
+    const LayerW& L = layers_[static_cast<size_t>(l)];
+    std::array<size_t, 3> sz{};
+    sz[0] = static_cast<size_t>(expert_inter_) * static_cast<size_t>(hidden_) /
+            static_cast<size_t>(L.h_be_g) * static_cast<size_t>(L.h_bb_g);
+    sz[1] = static_cast<size_t>(expert_inter_) * static_cast<size_t>(hidden_) /
+            static_cast<size_t>(L.h_be_u) * static_cast<size_t>(L.h_bb_u);
+    sz[2] = static_cast<size_t>(hidden_) * static_cast<size_t>(expert_inter_) /
+            static_cast<size_t>(L.h_be_d) * static_cast<size_t>(L.h_bb_d);
+    if (L.h_gate_bytes.size() != sz[0] * static_cast<size_t>(ne) ||
+        L.h_up_bytes.size() != sz[1] * static_cast<size_t>(ne) ||
+        L.h_down_bytes.size() != sz[2] * static_cast<size_t>(ne)) {
+      std::fprintf(stderr, "[pfstream] layer %d has an unexpected expert layout; disabled\n",
+                   l);
+      prefill_stream_layer_bytes_.clear();
+      return;
+    }
+    for (int part = 0; part < 3; ++part)
+      if (sz[part] > prefill_stream_max_bytes_[part]) prefill_stream_max_bytes_[part] = sz[part];
+    prefill_stream_layer_bytes_.push_back(sz);
+  }
+  if (!prefill_stream_copy_) prefill_stream_copy_ = cuda::create_stream();
+  if (!prefill_stream_main_) prefill_stream_main_ = cuda::create_stream();
+  // Order the switch after every queued default-stream operation (embedding upload...),
+  // then run the prefill kernels on the dedicated stream so the copy stream is free to
+  // overlap.  cuBLAS has its own handle stream and must follow.
+  cuda::sync();
+  prefill_stream_prev_stream_ = cuda::current_stream();
+  cuda::set_stream(prefill_stream_main_);
+  cublas::set_stream(prefill_stream_main_);
+  for (int slot = 0; slot < 2; ++slot) {
+    for (int part = 0; part < 3; ++part) {
+      // one slot holds every expert of the layer (ne slabs), sized for the largest layout
+      const size_t need = prefill_stream_max_bytes_[part] * static_cast<size_t>(ne);
+      if (prefill_stream_slab_[slot][part].size() < need)
+        prefill_stream_slab_[slot][part] = cuda::Buffer(need);
+    }
+    prefill_stream_ev_live_[slot] = false;
+    prefill_stream_done_live_[slot] = false;
+  }
+  // prime both slots: layer 0 while the first GPU-resident layers run, layer 1 next.
+  // BUGFIX: next_ must advance past the primed layers, otherwise end(0) re-uploads layer 0
+  // into slot 0 and every layer k>=2 runs with the weights of layer k-2.
+  int primed = 0;
+  for (int k = 0; k < 2 && k < static_cast<int>(prefill_stream_layers_.size()); ++k) {
+    prefill_stream_schedule_upload(k);
+    ++primed;
+  }
+  prefill_stream_next_ = primed;
+  prefill_stream_active_ = true;
+  std::fprintf(stderr, "[pfstream] active: %zu CPU MoE layers, up to %zu MiB/layer staged\n",
+               prefill_stream_layers_.size(),
+               static_cast<size_t>(ir_.moe.n_expert) *
+                   (prefill_stream_max_bytes_[0] + prefill_stream_max_bytes_[1] +
+                    prefill_stream_max_bytes_[2]) / 1048576);
+}
+
+void DenseRunner::prefill_stream_schedule_upload(int k) {
+  if (k < 0 || k >= static_cast<int>(prefill_stream_layers_.size())) return;
+  const int slot = k % 2;
+  const int layer = prefill_stream_layers_[static_cast<size_t>(k)];
+  const LayerW& L = layers_[static_cast<size_t>(layer)];
+  const std::array<size_t, 3>& sz = prefill_stream_layer_bytes_[static_cast<size_t>(k)];
+  // The slot may still be read by the previous layer's compute: make the copy stream
+  // wait for that layer's compute-done event (device-side, no host block).
+  if (prefill_stream_done_live_[slot]) {
+    prefill_stream_done_ev_[slot].stream_wait(prefill_stream_copy_);
+    prefill_stream_done_live_[slot] = false;
+  }
+  void* saved = cuda::current_stream();
+  cuda::set_stream(prefill_stream_copy_);
+  const size_t ne_sz = static_cast<size_t>(ir_.moe.n_expert);
+  prefill_stream_slab_[slot][0].upload_async(L.h_gate_bytes.data(), sz[0] * ne_sz);
+  prefill_stream_slab_[slot][1].upload_async(L.h_up_bytes.data(), sz[1] * ne_sz);
+  prefill_stream_slab_[slot][2].upload_async(L.h_down_bytes.data(), sz[2] * ne_sz);
+  prefill_stream_ev_[slot].record_on(prefill_stream_copy_);
+  prefill_stream_ev_live_[slot] = true;
+  cuda::set_stream(saved);
+  if (ENGINE_ENV_ON("ENGINE_PREFILL_STREAM_DBG"))
+    std::fprintf(stderr, "[pfstream] upload layer %d -> slot %d (%zu MiB)\n", layer, slot,
+                 static_cast<size_t>(ir_.moe.n_expert) * (sz[0] + sz[1] + sz[2]) / 1048576);
+}
+
+bool DenseRunner::prefill_stream_begin_layer(int layer_ix) {
+  if (!prefill_stream_active_) return false;
+  const auto it = std::find(prefill_stream_layers_.begin(), prefill_stream_layers_.end(),
+                            layer_ix);
+  if (it == prefill_stream_layers_.end()) return false;
+  const int k = static_cast<int>(it - prefill_stream_layers_.begin());
+  const int slot = k % 2;
+  // Device-side ordering: the compute stream waits for the slot's copy event, no host
+  // round trip and no full stream flush.
+  if (prefill_stream_ev_live_[slot])
+    prefill_stream_ev_[slot].stream_wait(cuda::current_stream());
+  if (ENGINE_ENV_ON("ENGINE_PREFILL_STREAM_DBG"))
+    std::fprintf(stderr, "[pfstream] begin layer %d k=%d slot=%d\n", layer_ix, k, slot);
+  LayerW& L = layers_[static_cast<size_t>(layer_ix)];
+  const int ne = ir_.moe.n_expert;
+  prefill_stream_q_.clear();
+  prefill_stream_q_.reserve(static_cast<size_t>(ne) * 3);
+  const int n_out[3] = {expert_inter_, expert_inter_, hidden_};
+  const int n_in[3] = {hidden_, hidden_, expert_inter_};
+  const std::string types[3] = {L.h_type_g, L.h_type_u, L.h_type_d};
+  const int bbs[3] = {L.h_bb_g, L.h_bb_u, L.h_bb_d};
+  const int bes[3] = {L.h_be_g, L.h_be_u, L.h_be_d};
+  const std::array<size_t, 3>& sz = prefill_stream_layer_bytes_[static_cast<size_t>(k)];
+  for (int e = 0; e < ne; ++e) {
+    for (int part = 0; part < 3; ++part) {
+      QTensor q;
+      q.type = types[part];
+      q.block_bytes = bbs[part];
+      q.block_elems = bes[part];
+      q.n_out = n_out[part];
+      q.n_in = n_in[part];
+      q.valid = true;
+      q.raw = static_cast<const unsigned char*>(prefill_stream_slab_[slot][part].data()) +
+              static_cast<size_t>(e) * sz[part];
+      prefill_stream_q_.push_back(std::move(q));
+    }
+  }
+  prefill_stream_q_saved_.swap(L.q_experts);
+  L.q_experts.swap(prefill_stream_q_);
+  prefill_stream_saved_cpu_begin_ = L.cpu_begin;
+  L.cpu_begin = ne;   // every expert is "GPU-resident" for this pass
+  prefill_stream_installed_ = layer_ix;
+  prefill_stream_installed_k_ = k;
+  return true;
+}
+
+void DenseRunner::prefill_stream_end_layer() {
+  if (prefill_stream_installed_ < 0) return;
+  LayerW& L = layers_[static_cast<size_t>(prefill_stream_installed_)];
+  const int slot = prefill_stream_installed_k_ % 2;
+  // Record that this layer's compute is done on the main stream; the copy stream will
+  // wait for it before overwriting the slot.
+  prefill_stream_done_ev_[slot].record_on(cuda::current_stream());
+  prefill_stream_done_live_[slot] = true;
+  L.cpu_begin = prefill_stream_saved_cpu_begin_;
+  prefill_stream_q_.swap(L.q_experts);
+  prefill_stream_q_.clear();
+  prefill_stream_q_saved_.swap(L.q_experts);
+  prefill_stream_installed_ = -1;
+  prefill_stream_installed_k_ = -1;
+  // Prefetch two layers ahead into the slot just released (overlaps the next layer).
+  if (prefill_stream_next_ < static_cast<int>(prefill_stream_layers_.size()))
+    prefill_stream_schedule_upload(prefill_stream_next_++);
+}
+
+void DenseRunner::prefill_stream_deactivate() {
+  if (!prefill_stream_active_) return;
+  // Drain the streaming compute stream before restoring the default/cuBLAS streams.
+  if (prefill_stream_main_) cuda::stream_sync(prefill_stream_main_);
+  prefill_stream_active_ = false;
+  cuda::set_stream(prefill_stream_prev_stream_);
+  cublas::set_stream(prefill_stream_prev_stream_);
+  for (int slot = 0; slot < 2; ++slot) {
+    if (prefill_stream_ev_live_[slot]) {
+      prefill_stream_ev_[slot].synchronize();
+      prefill_stream_ev_live_[slot] = false;
+    }
+  }
+  if (ENGINE_ENV_ON("ENGINE_PREFILL_STREAM_DBG"))
+    std::fprintf(stderr, "[pfstream] deactivated\n");
 }
 
 }  // namespace runner

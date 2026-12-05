@@ -197,6 +197,19 @@ class DenseRunner {
     int block_bytes = 0, block_elems = 0;
     int n_out = 0, n_in = 0;
     bool valid = false;
+    // Prefill expert streaming: when non-null, matmul reads the quantized slab from this
+    // device pointer instead of `data` (the streaming arena slices one per-layer buffer
+    // into per-expert views instead of allocating 3*ne buffers).
+    const unsigned char* raw = nullptr;
+    const unsigned char* data_ptr() const {
+      return raw ? raw : static_cast<const unsigned char*>(data.data());
+    }
+    uint64_t data_bytes() const {
+      if (!raw) return data.size();
+      const uint64_t blocks = (static_cast<uint64_t>(n_out) * static_cast<uint64_t>(n_in)) /
+                              static_cast<uint64_t>(block_elems);
+      return blocks * static_cast<uint64_t>(block_bytes);
+    }
   };
 
   struct LayerW {
@@ -600,6 +613,38 @@ class DenseRunner {
   // overhead on top of ~1.3 s of GPU work.
   std::map<int, std::unique_ptr<cuda::Graph>> prefill_graphs_;
   bool prefill_graph_ = true;
+
+  // ---- prefill expert streaming (prototype; ENGINE_PREFILL_STREAM_GPU=1) ----
+  bool prefill_stream_gpu_ = false;
+  bool prefill_stream_active_ = false;
+  void* prefill_stream_copy_ = nullptr;          // dedicated H2D copy stream
+  // Dedicated compute stream: the legacy default stream implicitly synchronises with all
+  // blocking streams, which serialised the H2D copy of layer k+2 with the compute of
+  // layer k+1.  A separate current stream + device-side event waits remove that coupling.
+  void* prefill_stream_main_ = nullptr;
+  void* prefill_stream_prev_stream_ = nullptr;
+  cuda::Event prefill_stream_ev_[2];             // copy-complete events (per slot)
+  bool prefill_stream_ev_live_[2] = {false, false};
+  cuda::Event prefill_stream_done_ev_[2];        // compute-done events (per slot)
+  bool prefill_stream_done_live_[2] = {false, false};
+  cuda::Buffer prefill_stream_slab_[2][3];       // [slot][gate, up, down]
+  // per-CPU-layer slab sizes (the 35B mixes Q4_K and Q6_K expert layers, so the
+  // per-expert slab is not the same for every layer); the buffers are sized to the max.
+  std::vector<std::array<size_t, 3>> prefill_stream_layer_bytes_;
+  size_t prefill_stream_max_bytes_[3] = {0, 0, 0};
+  std::vector<int> prefill_stream_layers_;       // CPU MoE layers, pipeline order
+  int prefill_stream_next_ = 0;                  // next index into prefill_stream_layers_
+  std::vector<QTensor> prefill_stream_q_;        // temporary views installed on the layer
+  std::vector<QTensor> prefill_stream_q_saved_;  // the layer's original q_experts (empty)
+  int prefill_stream_installed_ = -1;
+  int prefill_stream_installed_k_ = -1;
+  int prefill_stream_saved_cpu_begin_ = -1;
+  int prefill_stream_layer_limit_ = -1;   // debug: stream only the first N CPU layers
+  void prefill_stream_activate();
+  void prefill_stream_deactivate();
+  void prefill_stream_schedule_upload(int k);
+  bool prefill_stream_begin_layer(int layer_ix);
+  void prefill_stream_end_layer();
   // Logits rows reserved for prefill chunk sizing (default 1: a last_row_only prefill
   // head computes one row; 0 restores rows*vocab*4).  ensure_logits_rows() grows the
   // buffer when a caller asks for full logits.
