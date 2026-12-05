@@ -61,6 +61,7 @@ def analyse(doc):
         out["layers"].append({
             "layer": int(ly.get("layer", -1)),
             "total": total,
+            "hist": hist,
             "gini": gini(hist),
             "coverage": {str(k): round(100.0 * coverage(hist, k), 2)
                          for k in (8, 16, 32, 64)},

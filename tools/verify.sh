@@ -163,6 +163,18 @@ for m in "${MODELS[@]}"; do
   [ -e "$m" ] || { echo "skip (missing): $m"; continue; }
   "$PY" tools/diff_plan.py "$m" || fail=1
 done
+# Hot-expert pin: tiny-fixture self-consistency (pin file from a trace, pinned tokens ==
+# baseline tokens, placement line + coverage printed).
+if [ -f build/fixtures/tiny_gguf_moe/model.gguf ] && [ -x ./build/engine.exe ]; then
+  echo
+  echo "== hot-expert pin (tiny fixture) =="
+  if ! "$PY" tools/check_expert_pin.py build/fixtures/tiny_gguf_moe/model.gguf; then
+    fail=1
+  fi
+else
+  echo "skip hot-expert pin check (missing tiny fixture or engine.exe)"
+fi
+
 # Expert routing trace: tiny-fixture self-consistency (hist sums, on/off token parity).
 if [ -f build/fixtures/tiny_gguf_moe/model.gguf ] && [ -x ./build/engine.exe ]; then
   echo

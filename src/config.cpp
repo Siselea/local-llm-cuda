@@ -44,6 +44,15 @@ const OptionDef kDefs[] = {
      "historical ~3/4 of logical CPUs (9)"},
     {"gpu_layers", "ENGINE_GPU_LAYERS", "gpu-layers", true, false, Type::Int, "-1",
      -1, 4096, "number of MoE layers kept on the GPU, -1 = auto (layer granular)"},
+    {"expert_pin_file", "ENGINE_EXPERT_PIN_FILE", "expert-pin-file", true, false,
+     Type::String, "",
+     0, 0,
+     "per-layer hot-expert pin file (JSON from tools/expert_pin.py).  When set, every MoE "
+     "layer keeps its first expert_pin_top (frequency-ordered) experts on the GPU and the "
+     "rest on the host; the routing ids are remapped so the logits stay identical"},
+    {"expert_pin_top", "ENGINE_EXPERT_PIN_TOP", "expert-pin-top", true, false, Type::Int, "32",
+     0, 4096,
+     "number of hot experts pinned to the GPU per MoE layer (only with expert_pin_file)"},
     {"gpu_experts", "ENGINE_GPU_EXPERTS", "gpu-experts", true, false, Type::Int, "-1",
      -1, 100000, "experts per MoE layer kept on the GPU, -1 = auto/layer placement"},
     {"layers", "ENGINE_LAYERS", "layers", true, false, Type::Int, "0",

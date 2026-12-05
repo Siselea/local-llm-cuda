@@ -369,6 +369,12 @@ class DenseRunner {
   void stop_clock_warmer();
   void run_moe(int layer, int n_tokens);
   int gpu_experts_ = -1;
+  // Hot-expert pin (expert_pin_file): per-layer expert order (old ids by routing
+  // frequency) and the old->new id map the router output is translated through.
+  bool expert_pin_active_ = false;
+  int expert_pin_top_ = 0;
+  std::vector<std::vector<int>> expert_pin_order_;    // [layer] old ids, pinned first
+  std::vector<std::vector<int>> expert_pin_new_id_;   // [layer] old id -> new id
   // Layer-granular placement: llama.cpp keeps whole MoE layers on CPU
   // (--n-cpu-moe). Splitting each layer's experts is much slower because every
   // MoE layer then needs a host round-trip.

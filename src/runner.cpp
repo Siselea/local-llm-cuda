@@ -19,6 +19,7 @@
 #include "engine/cpu_matvec.h"
 #include "engine/cuda.h"
 #include "engine/fp16.h"
+#include "engine/json_parse.h"
 #include "engine/kernels.h"
 #include "engine/st.h"
 
@@ -771,6 +772,114 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
     if (dense_bytes * 4 + (1ull << 30) > cuda::mem_info().free_bytes) prefill_f32_ = false;
   }
 
+  // ---- hot-expert pin (per-layer partial GPU residency) ----
+  // Reads the per-layer frequency table from tools/expert_pin.py and reorders each MoE
+  // layer's experts so the first N (hottest) can stay on the GPU with the existing
+  // part-GPU machinery.  Router ids are remapped old->new, so results are identical.
+  {
+    const std::string pin_file = cfg.get_string("expert_pin_file");
+    const int ne = ir_.moe.n_expert;
+    if (!pin_file.empty() && ne > 0) {
+      std::ifstream pf(pin_file, std::ios::binary);
+      if (!pf) {
+        if (debug_)
+          std::fprintf(stderr, "[placement] expert_pin: cannot open %s, pinning off\n",
+                       pin_file.c_str());
+      } else {
+        std::string text((std::istreambuf_iterator<char>(pf)),
+                         std::istreambuf_iterator<char>());
+        const jsonp::Value doc = jsonp::parse(text);
+        const jsonp::Value* layers = doc.find("layers");
+        const int doc_ne = static_cast<int>(doc.get_num("n_expert", ne));
+        if (!layers || !layers->is_array() || doc_ne != ne) {
+          std::fprintf(stderr,
+                       "[placement] expert_pin: invalid pin file %s (n_expert %d vs %d), "
+                       "pinning off\n",
+                       pin_file.c_str(), doc_ne, ne);
+        } else {
+          expert_pin_order_.assign(static_cast<size_t>(ir_.n_layer), {});
+          bool ok = true;
+          for (const auto& lv : layers->arr) {
+            const int lidx = static_cast<int>(lv.get_num("layer", -1));
+            const jsonp::Value* ids = lv.find("ids");
+            if (lidx < 0 || lidx >= ir_.n_layer || !ids || !ids->is_array()) {
+              ok = false;
+              break;
+            }
+            std::vector<int> order;
+            std::vector<bool> seen(static_cast<size_t>(ne), false);
+            for (const auto& iv : ids->arr) {
+              const int id = static_cast<int>(iv.num);
+              if (id < 0 || id >= ne || seen[static_cast<size_t>(id)]) continue;
+              seen[static_cast<size_t>(id)] = true;
+              order.push_back(id);
+            }
+            for (int id = 0; id < ne; ++id)
+              if (!seen[static_cast<size_t>(id)]) order.push_back(id);
+            expert_pin_order_[static_cast<size_t>(lidx)] = std::move(order);
+          }
+          if (!ok) {
+            std::fprintf(stderr, "[placement] expert_pin: malformed pin file %s, pinning off\n",
+                         pin_file.c_str());
+            expert_pin_order_.clear();
+          } else {
+            int pin_n = static_cast<int>(cfg.get_int("expert_pin_top"));
+            if (pin_n < 1) pin_n = 1;
+            if (pin_n > ne) pin_n = ne;
+            int n_moe_layers = 0;
+            for (const auto& ly : ir_.layers)
+              if (ly.n_expert_tensors > 0) ++n_moe_layers;
+            if (n_moe_layers <= 0) n_moe_layers = 1;
+            const uint64_t per_expert = ir_.expert_bytes() / static_cast<uint64_t>(ne) +
+                                        (static_cast<uint64_t>(ne) ? 1u : 0u);
+            const uint64_t kv = static_cast<uint64_t>(kv_layer_bytes(max_seq_)) *
+                                static_cast<uint64_t>(n_kv_layers_);
+            const uint64_t reserve =
+                kv + (static_cast<uint64_t>(cfg.get_int("workspace_mb")) << 20) +
+                (static_cast<uint64_t>(cfg.get_int("vram_margin_mb")) << 20) +
+                vram_extra_reserve_;
+            const uint64_t free_now = cuda::mem_info().free_bytes;
+            // Auto-degrade: halve N until the pinned expert budget fits the free VRAM.
+            uint64_t pin_bytes = 0;
+            for (;;) {
+              pin_bytes = static_cast<uint64_t>(n_moe_layers) * pin_n * per_expert;
+              if (pin_n <= 0) break;
+              if (pin_bytes + reserve <= free_now) break;
+              const int next = pin_n / 2;
+              std::fprintf(stderr,
+                           "[placement] expert_pin: %d/layer needs %.2f GiB (free %.2f) - "
+                           "degrading to %d\n",
+                           pin_n, pin_bytes / 1073741824.0, free_now / 1073741824.0, next);
+              pin_n = next;
+            }
+            if (pin_n <= 0) {
+              std::fprintf(stderr,
+                           "[placement] expert_pin: no VRAM for any pinned expert, "
+                           "falling back to automatic placement\n");
+              expert_pin_order_.clear();
+            } else {
+              const double cov = doc.get_num("coverage_top_n_pooled", -1.0);
+              expert_pin_active_ = true;
+              expert_pin_top_ = pin_n;
+              expert_pin_new_id_.assign(static_cast<size_t>(ir_.n_layer), {});
+              for (int l = 0; l < ir_.n_layer; ++l) {
+                auto& map = expert_pin_new_id_[static_cast<size_t>(l)];
+                map.assign(static_cast<size_t>(ne), 0);
+                const auto& order = expert_pin_order_[static_cast<size_t>(l)];
+                for (int k = 0; k < ne; ++k) map[static_cast<size_t>(order[k])] = k;
+              }
+              gpu_experts_ = pin_n;
+              gpu_moe_layers_ = -1;
+              std::printf("[placement] expert_pin: %d/layer, VRAM=%.2f GiB, "
+                          "coverage=%s%.1f%%\n",
+                          pin_n, pin_bytes / 1073741824.0, cov >= 0 ? "" : "n/a",
+                          cov >= 0 ? cov : 0.0);
+            }
+          }
+        }
+      }
+    }
+  }
   // ---- expert placement: derive how many experts per layer fit in VRAM ----
   if (ir_.moe.n_expert > 0 && gpu_experts_ < 0 && container_ == Container::Gguf) {
     auto g = std::static_pointer_cast<gguf::Model>(gguf_);
@@ -2351,12 +2460,18 @@ void DenseRunner::load_weights() {
             w.cpu_begin = gpu_n;
           }
           w.q_experts.resize(static_cast<size_t>(gpu_n) * 3);
+          const std::vector<int>* pin = (expert_pin_active_ && i < static_cast<int>(
+                                                 expert_pin_order_.size()))
+                                            ? &expert_pin_order_[static_cast<size_t>(i)]
+                                            : nullptr;
+          auto pin_src = [&](int new_id) { return pin ? (*pin)[static_cast<size_t>(new_id)] : new_id; };
           for (int e = 0; e < gpu_n; ++e) {
-            load_qtensor_span(gate_name, e * gb_g, gb_g, expert_inter_, hidden_,
+            const int src = pin_src(e);
+            load_qtensor_span(gate_name, src * gb_g, gb_g, expert_inter_, hidden_,
                               w.q_experts[e * 3 + 0]);
-            load_qtensor_span(up_name, e * gb_u, gb_u, expert_inter_, hidden_,
+            load_qtensor_span(up_name, src * gb_u, gb_u, expert_inter_, hidden_,
                               w.q_experts[e * 3 + 1]);
-            load_qtensor_span(down_name, e * db, db, hidden_, expert_inter_,
+            load_qtensor_span(down_name, src * db, db, hidden_, expert_inter_,
                               w.q_experts[e * 3 + 2]);
           }
 
@@ -2396,6 +2511,21 @@ void DenseRunner::load_weights() {
             w.h_gate_bytes = read_gguf_raw(gate_name);
             w.h_up_bytes = read_gguf_raw(up_name);
             w.h_down_bytes = read_gguf_raw(down_name);
+            // Hot-expert pin: permute the host slabs into the new expert order so the
+            // existing CPU path can keep indexing by (new) expert id.
+            auto permute_slabs = [&](std::vector<unsigned char>& bytes, size_t slab) {
+              if (!pin) return;
+              std::vector<unsigned char> out(bytes.size());
+              for (int e = 0; e < ne_all; ++e) {
+                const int src = (*pin)[static_cast<size_t>(e)];
+                std::memcpy(out.data() + static_cast<size_t>(e) * slab,
+                            bytes.data() + static_cast<size_t>(src) * slab, slab);
+              }
+              bytes.swap(out);
+            };
+            permute_slabs(w.h_gate_bytes, gb_g);
+            permute_slabs(w.h_up_bytes, gb_u);
+            permute_slabs(w.h_down_bytes, db);
           }
         } else {
           // #10 (HIGH): F16/F32 (or mixed-type) experts land here.  This branch used to
@@ -2422,13 +2552,18 @@ void DenseRunner::load_weights() {
             w.host_up.reserve(static_cast<size_t>(ne_all));
             w.host_down.reserve(static_cast<size_t>(ne_all));
           }
+          const std::vector<int>* pin = (expert_pin_active_ && i < static_cast<int>(
+                                                 expert_pin_order_.size()))
+                                            ? &expert_pin_order_[static_cast<size_t>(i)]
+                                            : nullptr;
           for (int e = 0; e < ne_all; ++e) {
-            std::vector<float> g(gate_all.begin() + static_cast<long>(e) * g_elems,
-                                 gate_all.begin() + static_cast<long>(e + 1) * g_elems);
-            std::vector<float> u(up_all.begin() + static_cast<long>(e) * g_elems,
-                                 up_all.begin() + static_cast<long>(e + 1) * g_elems);
-            std::vector<float> dn(down_all.begin() + static_cast<long>(e) * d_elems,
-                                  down_all.begin() + static_cast<long>(e + 1) * d_elems);
+            const int src = pin ? (*pin)[static_cast<size_t>(e)] : e;
+            std::vector<float> g(gate_all.begin() + static_cast<long>(src) * g_elems,
+                                 gate_all.begin() + static_cast<long>(src + 1) * g_elems);
+            std::vector<float> u(up_all.begin() + static_cast<long>(src) * g_elems,
+                                 up_all.begin() + static_cast<long>(src + 1) * g_elems);
+            std::vector<float> dn(down_all.begin() + static_cast<long>(src) * d_elems,
+                                  down_all.begin() + static_cast<long>(src + 1) * d_elems);
             if (e < gpu_n) {
               w.experts[e].gate = upload(g);
               w.experts[e].up = upload(u);
@@ -3874,6 +4009,11 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   g_prof_router_ms += std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
   if (acc_moe && !use_dev) prof_acc::moe_route_ms += prof_acc::since(acc_t_route0);
+  if (expert_pin_active_ && layer < static_cast<int>(expert_pin_new_id_.size())) {
+    const auto& old_to_new = expert_pin_new_id_[static_cast<size_t>(layer)];
+    for (auto& rt : route)
+      for (auto& pr : rt) pr.first = old_to_new[static_cast<size_t>(pr.first)];
+  }
   if (fixed_route) {
     for (int t = 0; t < n_tokens; ++t) {
       route[t].clear();
