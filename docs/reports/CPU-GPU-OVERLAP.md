@@ -210,3 +210,47 @@ layer l+1 的 attention 需要 x_l' = x_l + xout_l（含 CPU 专家结果）
 - **方案 A（推荐）**：按 §7.3 做"sync/launch 压缩"原型（确定性安全，~2h 代码，预期 5–9%）；
 - **方案 B**：若坚持真正的 CPU/GPU 重叠，需要**跨 token**（MTP draft/verify 或 micro-batch
   pipeline）—— 那是另一条线（MTP/speculation），改动和验证成本都远超本轮 2–3h 时间盒。
+
+---
+
+## 8. 原型实测（router_async，35B A/B）→ **未通过，P3 关闭**
+
+原型代码在未合并分支 `spike/overlap-router-async`（`a1226cb`，默认 off、opt-in
+`ENGINE_ROUTER_ASYNC=1`）：CPU 专家层 decode 时，router GEMM 后在主 stream 记 event →
+专用 copy stream 等待该 event 并做 router-logits/hn 两个 pinned 异步 D2H → 记录 copy 完成
+event → host 只同步该 event，替代整条 `stream_sync()`；之后提交的 kernel 保持原 stream 顺序
+（算术顺序/字节不变）。
+
+### 8.1 35B A/B（同一 prompt、n=32、ctx4096、skip 8；桌面 Edge 在场，已记录快照）
+| 配置 | decode | wall | CPU 层 | 其中 sync/layer | 其中 rest/layer | placement |
+|---|---|---:|---:|---:|---:|---|
+| baseline | **23.0 tok/s** | 44.37 ms | 31×1.213=37.59 | **0.220** | 0.167 | gpu_moe_layers=9 |
+| router_async=1 | 22.0 tok/s | 45.62 ms | 31×1.238=38.36 | **0.004** | **0.424** | gpu_moe_layers=9（一致） |
+
+- **机制生效了**：`sync` 从 0.220 → **0.004 ms/layer**（≈ −6.7 ms/token），证明原来的
+  `stream_sync` 确实被换成了 event 等待；
+- **但收益被抵消**：`rest`（event 等待/复制流调度等未归类时间）从 0.167 → **0.424 ms/layer**
+  （≈ +8 ms/token），net **wall +2.8%、decode −4.3%** ⇒ 在 WDDM 下 event/pinned 的开销
+  与 `stream_sync` 同量级甚至更大。
+- **tokens 逐位一致**（跨进程：baseline probe、router_async probe、另一次 router_async 运行，
+  输出完全相同 `3177 34756 364 …`）⇒ 确定性没问题，只是没有收益。
+
+### 8.2 判定：**<5% gate ⇒ P3 关闭**
+- 按 lead 约定：decode 提升 <5% 即记录"WDDM 下 event/pinned 开销吃掉收益"，停止，不做更复杂版本；
+- 原型代码留在 `spike/overlap-router-async` **不合并**（默认 off 的 opt-in 开关也不值得进 main，
+  因为实测为负收益）；本报告作为负结果收口；
+- 经验：这台机器上 CPU 层串行的 `0.22 ms/layer sync` 已经是经过优化的合并同步（router logits +
+  hn 两次 pinned 异步复制 + 一次 flush）。把 flush 换成 event 只是把成本挪到 event/复制流调度，
+  没有净收益。**除非上真正的跨 token 流水（MTP/micro-batch，已被否决），否则 P3 无可做空间。**
+
+## 9. 方法论：做重叠优化前先画数据依赖链
+
+本次两次"看起来能并行"的尝试都被依赖链否掉：
+1. 热专家 pin 的"同层 CPU/GPU 专家并发" → 实际是混合放置的**调度点激增**（~1200 launch/token），
+   收益被 WDDM 吃掉；
+2. 本次"下一层 GPU 工作提前" → layer l+1 的 attention 依赖 x_l' = x_l + xout_l（含 layer l 的
+   CPU 专家结果），而 CPU 专家依赖 layer l 的 router、router 依赖 attention ⇒ **无合法空隙**；
+   kprof 的 17.78 ms GPU busy 是沿链分布，不是可搬动的独立工作。
+
+**结论：任何重叠/异步化改动，先在纸上（或代码里）把该层的 input→kernel→host→output 依赖链
+画出来；只有依赖链上真正独立的分支才可能重叠，否则只是把等待换了个地方。**
