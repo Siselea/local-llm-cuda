@@ -84,3 +84,41 @@
 ## 7. 下一步（gate ②+）
 
 按 lead 要求：rebase 到 `origin/main = f1760f4`（MoE grouped 组件已合入）→ 接入 layer-major `run_moe` prefill 函数（gather 一次 → 按批 B=32 multi dequant → grouped gemm → 现有 silu/scatter），目标 **35B 4096-token streaming prefill ≤4.5 s**，同时复测 512/1024/2048/4096、token 一致、decode 不回退。
+
+## 8. Gate ②+ 进展：MoE grouped 组件接入（f1760f4）
+
+### 8.1 接入方式（默认 off：`ENGINE_MOE_GROUPED=1` 开启）
+- 只改 layer-major `run_moe` 的 GPU-expert prefill 分支（`n_tokens > 8 && 全部专家在 GPU`）：
+  每层一次 `moe_gather_f16`（f32→fp16 按 batch）+ 每 32 个专家一批的
+  `moe_dequant_{q4k,q5k,q6k}_f16_multi`（gate/up/down 复用同一 67 MB f16 slab）
+  + `cublas::gemm_f16_nt_grouped`（gate、up、down；每批 3 次）+ 现有 silu / f32→f16 / scatter。
+  每层 launch 2300 → **81**（实测 `[layerms]`）。
+- 量化类型不在 {Q4_K,Q5_K,Q6_K,Q8_0} 或 kernel 缺失时自动回落到原 per-expert 循环（默认路径不变）。
+
+### 8.2 实测（clean-ish 窗口，35B，4096-token，auto streaming）
+| | prefill | gen | 每层 launch |
+|---|---:|---|---:|
+| 现有 per-expert（baseline） | 6,916.3 ms | `82 62` | ~2,200 |
+| **grouped** | **6,672.6 ms** | `82 62`（逐 token 一致） | **81** |
+
+每层 `[moe-grouped]` 时间（含 dequant+GEMM+silu+scatter）：GPU 驻留层 32–54 ms，
+streamed 层 32–71 ms；**MoE 本身已不是主要开销**。
+
+### 8.3 瓶颈分析（为什么还没到 ≤4.5 s）
+`[layerms]` 逐层数据（grouped on）：GPU 驻留 GDN 层 ~84–100 ms、full-attn 层 ~136 ms；
+**streamed 层 ~160 ms（GDN）/ ~216 ms（attn）**，每层比 GPU 驻留多 ~70–80 ms。
+该差额 ≈ pageable `upload_async` 的 host 阻塞（实测 `[pfstream] upload host=73–97 ms`）——
+即上传尚未完全被计算掩盖，是当前最大可优化项。
+
+### 8.4 已尝试但**未验证**：pinned 环形 staging
+把每层 490 MiB 先 memcpy 进 pinned ring 再真异步 H2D（省掉 pageable 的驱动 staging）。
+实现完成、编译通过，但在 host RAM 只剩 9–17 GiB 的争用窗口里 A/B 严重失真
+（同配置 baseline 从 6.9 s 恶化到 172.8 s，3–25×），**无法确认收益**；
+因此保持默认 pageable，pinned 走 `ENGINE_PFSTREAM_PINNED=1` opt-in，待干净窗口验证。
+
+### 8.5 结论与下一步
+- grouped 组件接入正确（token 逐位一致、launch 数 28× 下降），但单靠它 gate ②+ 只到 6.67 s；
+- 要达到 ≤4.5 s，还需：① 上传/计算完全掩盖（pinned ring 或消除 host 阻塞）② streamed 层
+  的 attention/GDN 与 GPU 驻留层的差额（~70 ms/层）需查（可能是 copy 与 compute 的 stream 排序）；
+- **环境要求**：35B 需要 ~16 GiB host RAM + ~10 GiB VRAM；当前其它 agent 占用导致 host RAM
+  仅 9–17 GiB、GPU free 9.4 GiB，无法做可信 A/B，需要干净窗口（≥22 GiB host / ≥11 GiB GPU）。

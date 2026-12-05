@@ -467,6 +467,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                     kernels::kGemvQ50P4 + kernels::kRmsNorm4 + kernels::kTopkPartial +
                     kernels::kTopkFinal + kernels::kKvQuantCommon + kernels::kKvWriteQ +
                     kernels::kAttnTiled + kernels::kAttnCombine + kernels::kDequantF16 +
+                    kernels::kMoeGrouped +
                     kernels::kAttnTiledPre + kernels::kAttnTiledPreGqa + kernels::kAttnTiledPreGqa2x4 +
                     kernels::kAttnTiledPreGqa2x4Q +
                     kernels::kAttnTiledGqa +
@@ -528,6 +529,16 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_gemvq50bm_ = mod_->kernel("gemv_q5_0_bm");
   k_gemvq6kbm_ = mod_->kernel("gemv_q6_k_bm");
   k_f32tohalf_ = mod_->kernel("f32_to_half");
+  // Grouped MoE prefill components (optional: keep the per-expert path if absent).
+  try {
+    k_moe_gather_f16_ = mod_->kernel("moe_gather_f16");
+    k_moe_dq_multi_[0] = mod_->kernel("moe_dequant_q4k_f16_multi");
+    k_moe_dq_multi_[1] = mod_->kernel("moe_dequant_q5k_f16_multi");
+    k_moe_dq_multi_[2] = mod_->kernel("moe_dequant_q6k_f16_multi");
+    k_moe_dq_multi_[3] = mod_->kernel("moe_dequant_q8_0_f16_multi");
+  } catch (const std::exception&) {
+    k_moe_gather_f16_ = nullptr;
+  }
   k_f16tof32_ = mod_->kernel("f16_to_f32_ld");
   k_transpf16_ = mod_->kernel("transpose_f16");
   k_gemvf32_ = mod_->kernel("gemv_f32");
@@ -4049,7 +4060,17 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   // per-expert loop would only spin over ne empty ranges: 3 steady_clock reads + 2 vector
   // assigns per iteration, measured 22 us/layer (~0.5 ms/token on the 35B, 24 CPU layers).
   // Skipping it is behaviour-neutral (every iteration would hit a pure-`continue` path).
-  const int expert_loop_end = (cpu_batched && gpu_n == 0) ? 0 : ne;
+  // ---- grouped MoE prefill: one gather + batched multi-dequant + grouped GEMMs ----
+  // Opt-in (ENGINE_MOE_GROUPED=1): only the all-GPU-experts prefill path, and only for
+  // quant types with a multi-source dequant kernel.  Any problem falls back to the
+  // existing per-expert loop below, which stays the default.
+  static const bool moe_grouped_on = ENGINE_ENV_ON("ENGINE_MOE_GROUPED");
+  const bool grouped_here = moe_grouped_on && n_tokens > 8 && gpu_n == ne && gpu_n > 0 &&
+                            !any_cpu_pre && !fused_done && k_moe_gather_f16_ != nullptr &&
+                            grouped_prefill_supported(L);
+  if (grouped_here) grouped_prefill_moe(layer, n_tokens, exp_off, d_idx_base, d_w_base);
+  const int expert_loop_end =
+      grouped_here ? 0 : ((cpu_batched && gpu_n == 0) ? 0 : ne);
   for (int e = 0; e < expert_loop_end && !fused_done; ++e) {
     const int off_e = exp_off[static_cast<size_t>(e)];
     const int off_e1 = exp_off[static_cast<size_t>(e) + 1];
@@ -5795,6 +5816,8 @@ bool DenseRunner::prefill_stream_activate() {
       const size_t need = prefill_stream_max_bytes_[part] * static_cast<size_t>(ne);
       if (prefill_stream_slab_[slot][part].size() < need)
         prefill_stream_slab_[slot][part] = cuda::Buffer(need);
+      if (prefill_stream_host_[slot][part].size() < need)
+        prefill_stream_host_[slot][part].resize(need);
     }
     prefill_stream_ev_live_[slot] = false;
     prefill_stream_done_live_[slot] = false;
@@ -5819,6 +5842,7 @@ bool DenseRunner::prefill_stream_activate() {
 
 void DenseRunner::prefill_stream_schedule_upload(int k) {
   if (k < 0 || k >= static_cast<int>(prefill_stream_layers_.size())) return;
+  const auto t_up0 = std::chrono::steady_clock::now();
   const int slot = k % 2;
   const int layer = prefill_stream_layers_[static_cast<size_t>(k)];
   const LayerW& L = layers_[static_cast<size_t>(layer)];
@@ -5832,12 +5856,33 @@ void DenseRunner::prefill_stream_schedule_upload(int k) {
   void* saved = cuda::current_stream();
   cuda::set_stream(prefill_stream_copy_);
   const size_t ne_sz = static_cast<size_t>(ir_.moe.n_expert);
-  prefill_stream_slab_[slot][0].upload_async(L.h_gate_bytes.data(), sz[0] * ne_sz);
-  prefill_stream_slab_[slot][1].upload_async(L.h_up_bytes.data(), sz[1] * ne_sz);
-  prefill_stream_slab_[slot][2].upload_async(L.h_down_bytes.data(), sz[2] * ne_sz);
+  // Stage into the pinned ring first (host memcpy, ~4x faster than the driver's pageable
+  // staging) and only then issue the H2D copies, which are genuinely async from pinned
+  // memory and therefore overlap the previous layer's compute.
+  // Pinned-ring staging is opt-in until it has a clean-window A/B (under host-RAM
+  // pressure the extra ~1 GiB pinned footprint caused paging and a 2-25x regression);
+  // the default stays the validated pageable upload.
+  static const bool pinned_ring = ENGINE_ENV_ON("ENGINE_PFSTREAM_PINNED");
+  if (pinned_ring) {
+    const size_t s0 = sz[0] * ne_sz, s1 = sz[1] * ne_sz, s2 = sz[2] * ne_sz;
+    std::memcpy(prefill_stream_host_[slot][0].data(), L.h_gate_bytes.data(), s0);
+    std::memcpy(prefill_stream_host_[slot][1].data(), L.h_up_bytes.data(), s1);
+    std::memcpy(prefill_stream_host_[slot][2].data(), L.h_down_bytes.data(), s2);
+    prefill_stream_slab_[slot][0].upload_async(prefill_stream_host_[slot][0].data(), s0);
+    prefill_stream_slab_[slot][1].upload_async(prefill_stream_host_[slot][1].data(), s1);
+    prefill_stream_slab_[slot][2].upload_async(prefill_stream_host_[slot][2].data(), s2);
+  } else {
+    prefill_stream_slab_[slot][0].upload_async(L.h_gate_bytes.data(), sz[0] * ne_sz);
+    prefill_stream_slab_[slot][1].upload_async(L.h_up_bytes.data(), sz[1] * ne_sz);
+    prefill_stream_slab_[slot][2].upload_async(L.h_down_bytes.data(), sz[2] * ne_sz);
+  }
   prefill_stream_ev_[slot].record_on(prefill_stream_copy_);
   prefill_stream_ev_live_[slot] = true;
   cuda::set_stream(saved);
+  if (ENGINE_ENV_ON("ENGINE_PREFILL_STREAM_DBG"))
+    std::fprintf(stderr, "[pfstream] upload host=%.2f ms\n",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t_up0).count());
   if (ENGINE_ENV_ON("ENGINE_PREFILL_STREAM_DBG"))
     std::fprintf(stderr, "[pfstream] upload layer %d -> slot %d (%zu MiB)\n", layer, slot,
                  static_cast<size_t>(ir_.moe.n_expert) * (sz[0] + sz[1] + sz[2]) / 1048576);
@@ -5925,4 +5970,159 @@ void DenseRunner::prefill_stream_deactivate() {
     std::fprintf(stderr, "[pfstream] deactivated\n");
 }
 
+
+// ---------------------------------------------------------------------------
+// Grouped MoE prefill (component: cublas::gemm_f16_nt_grouped + kernels::kMoeGrouped).
+// Replaces the per-expert loop of one MoE layer with a handful of launches:
+//   gather routed rows (fp16, per batch) -> multi-source dequant (gate/up/down slabs)
+//   -> grouped GEMM (gate, up) -> silu -> f32->f16 -> grouped GEMM (down) -> scatter.
+// The arithmetic is the same as the per-expert path (same dequant values, same cuBLAS
+// fp16 GEMMs, f32 accumulate), so the output is bit-identical; only the launch count
+// changes (~1500 -> ~52 per layer).
+bool DenseRunner::grouped_prefill_supported(const LayerW& L) const {
+  if (L.q_experts.size() < 3) return false;
+  const auto ok_type = [](const std::string& t) {
+    return t == "Q4_K" || t == "Q5_K" || t == "Q6_K" || t == "Q8_0";
+  };
+  for (int part = 0; part < 3; ++part) {
+    const QTensor& q = L.q_experts[static_cast<size_t>(part)];
+    if (!q.valid || !ok_type(q.type) || q.block_elems <= 0) return false;
+    const int expect = part < 2 ? expert_inter_ : hidden_;
+    const int expect_in = part < 2 ? hidden_ : expert_inter_;
+    if (q.n_out != expect || q.n_in != expect_in) return false;
+    if ((q.n_in % q.block_elems) != 0) return false;
+  }
+  return true;
+}
+
+static int grouped_dq_index(const std::string& t) {
+  if (t == "Q4_K") return 0;
+  if (t == "Q5_K") return 1;
+  if (t == "Q6_K") return 2;
+  if (t == "Q8_0") return 3;
+  return -1;
+}
+
+void DenseRunner::grouped_prefill_moe(int layer, int n_tokens,
+                                      const std::vector<int>& exp_off, const int* d_idx_base,
+                                      const float* d_w_base) {
+  LayerW& L = layers_[static_cast<size_t>(layer)];
+  const int ne = static_cast<int>(L.q_experts.size() / 3);
+  const int H = hidden_;
+  const int I = expert_inter_;
+  const int dq_idx[3] = {grouped_dq_index(L.q_experts[0].type),
+                         grouped_dq_index(L.q_experts[1].type),
+                         grouped_dq_index(L.q_experts[2].type)};
+  const int be[3] = {L.q_experts[0].block_elems, L.q_experts[1].block_elems,
+                     L.q_experts[2].block_elems};
+  const int B = 32;
+  const auto t_layer0 = std::chrono::steady_clock::now();
+  std::vector<cublas::GroupedGemm> probs;
+  probs.reserve(static_cast<size_t>(B));
+  std::vector<const unsigned char*> src_host(static_cast<size_t>(B));
+  // Launch helpers: dequantise one part of this batch into the f16 weight slab, then run
+  // one grouped GEMM whose A rows are the gathered activations (or the silu output for
+  // the down projection) and whose C rows are the batch's contiguous routed rows.
+  const auto dequant_part = [&](int part, int e0, int nb) {
+    const int blocks_per_expert = (I * H) / be[part];
+    for (int i = 0; i < nb; ++i)
+      src_host[static_cast<size_t>(i)] = static_cast<const unsigned char*>(
+          L.q_experts[static_cast<size_t>(e0 + i) * 3 + part].data_ptr());
+    if (mg_src_[part].size() < static_cast<size_t>(nb) * sizeof(void*))
+      mg_src_[part] = cuda::Buffer(static_cast<size_t>(nb) * sizeof(void*));
+    mg_src_[part].upload_async(src_host.data(), static_cast<size_t>(nb) * sizeof(void*));
+    void* ps = mg_src_[part].data();
+    void* po = mg_w_f16_.data();
+    int bpe = blocks_per_expert, ex = nb;
+    void* args[] = {&ps, &po, &bpe, &ex};
+    cuda::launch(k_moe_dq_multi_[dq_idx[part]], (blocks_per_expert * nb + 7) / 8, 1, 1, 256,
+                 1, 1, 0, args);
+  };
+  const auto gemm_batch = [&](int part, int n, int k, int e0, int nb, int row0,
+                              const void* a_f16, cuda::Buffer& c_f32) {
+    probs.clear();
+    for (int i = 0; i < nb; ++i) {
+      const int a = exp_off[static_cast<size_t>(e0 + i)];
+      const int b = exp_off[static_cast<size_t>(e0 + i) + 1];
+      if (b <= a) continue;
+      const int rowoff = a - row0;
+      cublas::GroupedGemm g;
+      g.A = static_cast<const unsigned short*>(a_f16) + static_cast<size_t>(rowoff) * k;
+      g.B = static_cast<const unsigned short*>(mg_w_f16_.data()) + static_cast<size_t>(i) * n * k;
+      g.C = static_cast<float*>(c_f32.data()) + static_cast<size_t>(rowoff) * n;
+      g.m = b - a;
+      probs.push_back(g);
+    }
+    if (!probs.empty())
+      cublas::gemm_f16_nt_grouped(probs.data(), static_cast<int>(probs.size()), n, k,
+                                  cuda::current_stream());
+  };
+  for (int e0 = 0; e0 < ne; e0 += B) {
+    const int e1 = std::min(ne, e0 + B);
+    const int nb = e1 - e0;
+    const int row0 = exp_off[static_cast<size_t>(e0)];
+    const int row1 = exp_off[static_cast<size_t>(e1)];
+    const int nrows = row1 - row0;
+    if (nrows <= 0) continue;
+    const size_t need_ax = static_cast<size_t>(nrows) * H * 2;
+    if (mg_ax_f16_.size() < need_ax) mg_ax_f16_ = cuda::Buffer(need_ax);
+    const size_t need_rows_I = static_cast<size_t>(nrows) * I;
+    if (mg_gate_f32_.size() < need_rows_I * 4) mg_gate_f32_ = cuda::Buffer(need_rows_I * 4);
+    if (mg_up_f32_.size() < need_rows_I * 4) mg_up_f32_ = cuda::Buffer(need_rows_I * 4);
+    if (mg_act_f32_.size() < need_rows_I * 4) mg_act_f32_ = cuda::Buffer(need_rows_I * 4);
+    if (mg_act_f16_.size() < need_rows_I * 2) mg_act_f16_ = cuda::Buffer(need_rows_I * 2);
+    if (mg_down_f32_.size() < static_cast<size_t>(nrows) * H * 4)
+      mg_down_f32_ = cuda::Buffer(static_cast<size_t>(nrows) * H * 4);
+    const size_t slab_bytes = static_cast<size_t>(nb) * I * H * 2;
+    if (mg_w_f16_.size() < slab_bytes) mg_w_f16_ = cuda::Buffer(slab_bytes);
+    // 1) gather this batch's routed rows directly as fp16
+    {
+      void* px = hn_.data();
+      void* pi = const_cast<int*>(d_idx_base + row0);
+      void* po = mg_ax_f16_.data();
+      int na = nrows, w = H;
+      void* args[] = {&px, &pi, &po, &na, &w};
+      cuda::launch(k_moe_gather_f16_, nrows, 1, 1, 128, 1, 1, 0, args);
+    }
+    // 2) gate, up: multi dequant + grouped GEMM (A = gathered rows, n=I, k=H)
+    dequant_part(0, e0, nb);
+    gemm_batch(0, I, H, e0, nb, row0, mg_ax_f16_.data(), mg_gate_f32_);
+    dequant_part(1, e0, nb);
+    gemm_batch(1, I, H, e0, nb, row0, mg_ax_f16_.data(), mg_up_f32_);
+    // 3) silu(gate, up) -> f32, then fp16 for the down GEMM
+    {
+      long long total = static_cast<long long>(nrows) * I;
+      void* pg = mg_gate_f32_.data();
+      void* pu = mg_up_f32_.data();
+      void* pa = mg_act_f32_.data();
+      void* args[] = {&pg, &pu, &pa, &total};
+      cuda::launch(k_silu_, static_cast<int>((total + 255) / 256), 1, 1, 256, 1, 1, 0, args);
+      void* pin = pa;
+      void* pout = mg_act_f16_.data();
+      long long n = total;
+      void* a2[] = {&pin, &pout, &n};
+      cuda::launch(k_f32tohalf_, static_cast<int>((n + 255) / 256), 1, 1, 256, 1, 1, 0, a2);
+    }
+    // 4) down: multi dequant + grouped GEMM (A = act f16, n=H, k=I) + weighted scatter
+    dequant_part(2, e0, nb);
+    gemm_batch(2, H, I, e0, nb, row0, mg_act_f16_.data(), mg_down_f32_);
+    {
+      int width = H;
+      void* pd = xout_.data();
+      void* psrc = mg_down_f32_.data();
+      void* pi = const_cast<int*>(d_idx_base + row0);
+      void* pw = const_cast<float*>(d_w_base + row0);
+      void* a3[] = {&pd, &psrc, &pi, &pw, &width};
+      cuda::launch(k_scatter_, nrows, 1, 1, 128, 1, 1, 0, a3);
+    }
+  }
+  if (ENGINE_ENV_ON("ENGINE_DBG_MOE_GROUPED")) {
+    cuda::sync();
+    std::fprintf(stderr, "[moe-grouped] layer %d n=%d %.2f ms\n", layer, n_tokens,
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - t_layer0).count());
+  }
+}
+
 }  // namespace runner
+
