@@ -853,19 +853,45 @@ MemInfo mem_info() {
   return m;
 }
 
-Event::Event() { check(g_driver.EventCreate(&ev_, 0), "cuEventCreate"); }
-void Event::record_on(void* stream) { check(g_driver.EventRecord(ev_, stream), "cuEventRecord"); }
+namespace {
+// Lazy event creation: a cuda::Event may be a struct/class member constructed before the
+// owning object's constructor body runs (DenseRunner's prefill-stream events are built
+// before cuda::init() in its ctor body), so cuEventCreate must not run in Event::Event().
+// Creating the CUevent on first use keeps the old semantics for every existing caller.
+void ensure_event(void*& ev) {
+  if (!ev) check(g_driver.EventCreate(&ev, 0), "cuEventCreate");
+}
+}  // namespace
+
+Event::Event() = default;
+void Event::record_on(void* stream) {
+  ensure_event(ev_);
+  check(g_driver.EventRecord(ev_, stream), "cuEventRecord");
+}
 void Event::stream_wait(void* stream) {
+  ensure_event(ev_);
   check(g_driver.StreamWaitEvent(stream, ev_, 0), "cuStreamWaitEvent");
 }
 Event::~Event() {
   if (ev_) g_driver.EventDestroy(ev_);
 }
-void Event::record() { check(g_driver.EventRecord(ev_, g_stream), "cuEventRecord"); }
-void Event::synchronize() { check(g_driver.EventSynchronize(ev_), "cuEventSynchronize"); }
+void Event::record() {
+  ensure_event(ev_);
+  check(g_driver.EventRecord(ev_, g_stream), "cuEventRecord");
+}
+void Event::synchronize() {
+  ensure_event(ev_);
+  check(g_driver.EventSynchronize(ev_), "cuEventSynchronize");
+}
 double Event::elapsed_ms(const Event& end) const {
+  // `this` is const here; both events are created lazily (elapsed_ms may be the first
+  // user of either one), so bind the handles through const_cast like the other methods.
+  Event* self = const_cast<Event*>(this);
+  Event& end_mut = const_cast<Event&>(end);
+  ensure_event(self->ev_);
+  ensure_event(end_mut.ev_);
   float ms = 0;
-  check(g_driver.EventElapsedTime(&ms, ev_, end.ev_), "cuEventElapsedTime");
+  check(g_driver.EventElapsedTime(&ms, self->ev_, end_mut.ev_), "cuEventElapsedTime");
   return static_cast<double>(ms);
 }
 
