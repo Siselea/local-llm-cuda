@@ -28,7 +28,8 @@ def nb32(d: int) -> int:
 
 
 def kv_layout_name(kv_type: int) -> str:
-    return "q8_0" if kv_type == 1 else ("q4_0" if kv_type == 2 else "f32")
+    return "q8_0" if kv_type == 1 else ("q4_0" if kv_type == 2 else
+                                       ("f16" if kv_type == 3 else "f32"))
 
 
 def kv_layer_count(ir: ModelIR) -> int:
@@ -66,7 +67,8 @@ def kv_bytes_per_token(ir: ModelIR, kv_type: int) -> int:
     vlen = a.value_length if a.value_length else a.key_length
     if kv_type == 0:
         return n * a.n_head_kv * (klen + vlen) * 4
-    bb = 34 if kv_type == 1 else 18
+    # f16 (kv_type 3): no block header, 32 values * 2 B = 64 B per 32-value block.
+    bb = 34 if kv_type == 1 else (18 if kv_type == 2 else 64)
     return n * a.n_head_kv * (nb32(klen) + nb32(vlen)) * bb
 
 

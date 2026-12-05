@@ -131,7 +131,9 @@ def _kv_type(value: str) -> int:
         return 1
     if v in ("q4_0", "q4", "2"):
         return 2
-    raise SystemExit(f"--kv-type expects f32|q8_0|q4_0 (or 0|1|2), got {value}")
+    if v in ("f16", "fp16", "16", "half", "3"):
+        return 3
+    raise SystemExit(f"--kv-type expects f32|q8_0|q4_0|f16 (or 0|1|2|3), got {value}")
 
 
 def cmd_plan(args) -> int:

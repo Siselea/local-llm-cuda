@@ -166,7 +166,7 @@ KV cache 是 decode 阶段唯一随上下文线性增长的显存与读放来源
 
 | key | CLI | env | 类型 | 默认 | 说明 |
 |---|---|---|---|---|---|
-| `kv_type` | `--kv-type <v>` | `ENGINE_KV_TYPE` | string | `f32` | KV cache 精度：`f32`（默认/历史布局）、`q8_0`（34 B/32 值，推荐）、`q4_0`（18 B/32 值，最省显存，精度较低）。9B 上每 token KV：f32 64 KiB / q8_0 17 KiB / q4_0 9 KiB。MLA 模型（Coder-V2-Lite）强制 f32（无量化 MLA 内核，启动时会打印说明） |
+| `kv_type` | `--kv-type <v>` | `ENGINE_KV_TYPE` | string | `f32` | KV cache 精度：`f32`（默认/历史布局）、`q8_0`（34 B/32 值，推荐）、`q4_0`（18 B/32 值，最省显存，精度较低）、`f16`（32 B/32 值，显存减半 ⇒ 上下文翻倍；35B prefill attention 实测约 1.11×、decode KV 带宽减半）。9B 上每 token KV：f32 64 KiB / f16 32 KiB / q8_0 17 KiB / q4_0 9 KiB。MLA 模型（Coder-V2-Lite）强制 f32（无量化 MLA 内核，启动时会打印说明） |
 | `kv_offload` | `--kv-offload[=0]` | `ENGINE_KV_OFFLOAD` | bool | `false` | 预留：把 KV 放主机内存。**当前版本未实现主机映射 KV**（会打印说明并回退为"KV 必须放显存"，由 `ctx_auto` 推导上限），1M 上下文的显存账见 §6.2 |
 | `ctx_auto` | `--ctx-auto[=0]` | `ENGINE_CTX_AUTO` | bool | `true` | 装载前按 `空闲显存 − 权重 − 激活 − reserve` 与 `kv_type` 推导该配置能支持的最大 ctx，与 `--ctx` 取较小值并打印决策依据（`[ctx] budget ...` / `[ctx] CLAMPED ...` / 各 kv_type 的最大 ctx）。`--ctx 0` = 完全交给自适应推导 |
 | `prefill_rows` | `--prefill-rows <v>` | `ENGINE_PREFILL_ROWS` | int [1,65536] | `512` | 激活缓冲的行上限：prompt 超过该长度时**分块 prefill**（每块 `prefill_rows` 个 token）。历史上激活（尤其 `logits_`）按 `max_seq × vocab × 4` 分配，`--ctx 131072` 时需要 130 TB，因此长上下文必须分块；显存不足时装载阶段会自动下调该值并打印 |

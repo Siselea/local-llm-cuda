@@ -292,6 +292,13 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                  "(no quantized MLA kernels) -> f32\n");
     kv_type_ = 0;
   }
+  if (kv_type_ == 3 && !kv_quant_ok()) {
+    std::fprintf(stderr,
+                 "[kv] kv-type f16 unsupported for head_dim=%d (v1 supports D%%32==0 && "
+                 "D<=256); using f32\n",
+                 head_dim_);
+    kv_type_ = 0;
+  }
   derive_ctx_limit(max_seq_);
   prefill_rows_ = static_cast<int>(cfg.get_int("prefill_rows"));
   if (prefill_rows_ < 1) prefill_rows_ = 1;
@@ -517,12 +524,14 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_gemvq50dp4a_ = mod_->kernel("gemv_q5_0_dp4a");
   k_attnw_ = mod_->kernel("attn_cached_w");
   k_kvwriteq_ = mod_->kernel("kv_write_q");
+  k_kvwrite_f16_ = mod_->kernel("kv_write_f16");
   k_attntiled_ = mod_->kernel("attn_tiled");
   k_attntiledpre_ = mod_->kernel("attn_tiled_pre");
   k_attntiledgqa_ = mod_->kernel("attn_tiled_gqa");
   k_attntiledpregqa_ = mod_->kernel("attn_tiled_pre_gqa");
   k_attntiledpregqa2x4_ = mod_->kernel("attn_tiled_pre_gqa2x4");
   k_attntiledpregqa2x4q_ = mod_->kernel("attn_tiled_pre_gqa2x4_q");
+  k_attntiledpregqa2x4h_ = mod_->kernel("attn_tiled_pre_gqa2x4_h");
   k_attncombine_ = mod_->kernel("attn_combine");
   k_repackbm_ = mod_->kernel("repack_block_major");
   k_gemvq80bm_ = mod_->kernel("gemv_q8_0_bm");
@@ -980,7 +989,11 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
 // KV cache quantization + long-context attention
 // ---------------------------------------------------------------------------
 // Mirror of the device-side block layout (src kernels.h, kKvQuantCommon).
-static inline int kv_bb_of(int t) { return t == 1 ? 34 : (t == 2 ? 18 : 4); }
+// f16 (kv_type 3): 32 values * 2 B = 64 B per "32-value block"; the block notion
+// keeps the shared row formula exact (row = nb * 64 = D * 2 for D % 32 == 0).
+static inline int kv_bb_of(int t) {
+  return t == 1 ? 34 : (t == 2 ? 18 : (t == 3 ? 64 : 4));
+}
 static inline int kv_nb_of(int D) { return (D + 31) / 32; }
 
 bool DenseRunner::kv_quant_ok() const {
@@ -1068,7 +1081,10 @@ void DenseRunner::ensure_logits_rows(int rows) {
 
 void DenseRunner::derive_ctx_limit(int requested) {
   auto& cfg = engine::config::Config::get();
-  const char* kv_name = kv_type_ == 1 ? "q8_0" : (kv_type_ == 2 ? "q4_0" : "f32");
+  const char* kv_name = kv_type_ == 1 ? "q8_0"
+                        : kv_type_ == 2 ? "q4_0"
+                        : kv_type_ == 3 ? "f16"
+                                       : "f32";
   n_kv_layers_ = 0;
   for (int i = 0; i < ir_.n_layer; ++i) {
     const bool has = !(ir_.ssm.variant != "none" && ir_.layers[i].kind != "attn");
@@ -1198,7 +1214,7 @@ void DenseRunner::derive_ctx_limit(int requested) {
                  kv_per_token * static_cast<size_t>(requested) / 1048576.0,
                  (free_at_load > weights + reserve ? (free_at_load - weights - reserve) : 0) /
                      1048576.0);
-    for (int t = 0; t < 3; ++t) {
+    for (int t = 0; t < 4; ++t) {
       const int save = kv_type_;
       kv_type_ = t;
       const size_t pt = kv_layer_bytes(1) * static_cast<size_t>(n_kv_layers_);
@@ -1207,7 +1223,7 @@ void DenseRunner::derive_ctx_limit(int requested) {
                                ? free_at_load - weights - act - reserve
                                : 0;
       std::fprintf(stderr, "[ctx]   with kv_type=%s: max_ctx=%d\n",
-                   t == 0 ? "f32" : (t == 1 ? "q8_0" : "q4_0"),
+                   t == 0 ? "f32" : (t == 1 ? "q8_0" : (t == 2 ? "q4_0" : "f16")),
                    pt ? static_cast<int>(avail / pt) : 0);
       kv_type_ = save;
     }
@@ -1307,6 +1323,10 @@ void DenseRunner::kv_write_layer(LayerW& L, int n_tokens, cuda::Buffer& k,
   if (kv_type_ == 0) {
     void* args[] = {&pk, &pv, &pK, &pV, &pp, &nkv, &d, &ms};
     cuda::launch(k_kvwrite_, n_tokens * n_kv_, 1, 1, 32, 1, 1, 0, args);
+  } else if (kv_type_ == 3) {
+    // f16: same args as kv_write, output rows are D f16 values (no block header)
+    void* args[] = {&pk, &pv, &pK, &pV, &pp, &nkv, &d, &ms};
+    cuda::launch(k_kvwrite_f16_, n_tokens * n_kv_, 1, 1, 128, 1, 1, 0, args);
   } else {
     int kt = kv_type_;
     void* args[] = {&pk, &pv, &pK, &pV, &pp, &nkv, &d, &ms, &kt};
@@ -1379,6 +1399,17 @@ void DenseRunner::run_attn(LayerW& L, int n_tokens, int start_pos, cuda::Buffer&
                   &pp,  &nh,  &nkv, &d,      &ms,  &kt,  &ns, &stride};
   (void)rows_s;
   const int gqa_rep = n_kv_ > 0 ? n_head_ / n_kv_ : 1;
+  // f16 KV: same 2x4 GQA layout as f32, but K/V rows are half the bytes.  Measured on
+  // 35B M=4096: 54.1 -> 48.6 ms (1.11x; SIMT loop is ALU-bound, see F16-KV.md).
+  if (!split && attn_pre_rows_ > 1 && k_attntiledpregqa2x4h_ && attn_gqa_ &&
+      head_dim_ == 256 && gqa_rep == 8 && n_head_ % n_kv_ == 0 && kv_type_ == 3) {
+    int rpb = attn_pre_rows_ > 4 ? 4 : attn_pre_rows_;
+    int rep = gqa_rep, nt = n_tokens;
+    void* pargs2x4h[] = {&pq, &pKf, &pVf, &po, &pp, &nt, &nh, &nkv, &d, &ms, &rep};
+    cuda::launch(k_attntiledpregqa2x4h_, (n_tokens + rpb - 1) / rpb, n_kv_, 1, 64 * rpb, 1,
+                 1, 0, pargs2x4h);
+    return;
+  }
   // Quantized KV (q8_0/q4_0) drops the attention K/V traffic to 0.27x/0.14x of f32,
   // which is the only way below the f32 HBM floor (~102 ms at M=4096); same two
   // 4-head warps per row, decode via kv_get() (the shared mapping).
@@ -5254,9 +5285,17 @@ void DenseRunner::load_config_snapshot() {
     kv_type_ = 0;
     if (kvt == "q8_0" || kvt == "q8" || kvt == "8") kv_type_ = 1;
     else if (kvt == "q4_0" || kvt == "q4" || kvt == "4") kv_type_ = 2;
+    else if (kvt == "f16" || kvt == "fp16" || kvt == "16" || kvt == "half") kv_type_ = 3;
     else if (!kvt.empty() && kvt != "f32" && kvt != "fp32")
-      std::fprintf(stderr, "[kv] unknown kv_type '%s' (f32|q8_0|q4_0) -> f32\n",
+      std::fprintf(stderr, "[kv] unknown kv_type '%s' (f32|q8_0|q4_0|f16) -> f32\n",
                    kvt.c_str());
+    // v1: f16 KV + layer-major streaming prefill is not validated together -> f32.
+    if (kv_type_ == 3 && prefill_stream_gpu_) {
+      std::fprintf(stderr,
+                   "[kv] prefill streaming (ENGINE_PREFILL_STREAM_GPU) + kv-type f16 is "
+                   "not supported in v1; using f32\n");
+      kv_type_ = 0;
+    }
     kv_split_ = static_cast<int>(cfg.get_int("kv_split"));
     if (kv_split_ < 1) kv_split_ = 1;
     if (kv_split_ > 32) kv_split_ = 32;   // config caps at 32; keep the clamp in sync

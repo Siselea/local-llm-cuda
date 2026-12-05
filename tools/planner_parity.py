@@ -13,7 +13,7 @@ tool asserts they agree byte-for-byte on the full JSON document:
 
 Memory inputs are simulated (--vram-gib/--host-gib) so the comparison is deterministic and
 does not need a GPU: VRAM = {4,8,12,24} GiB, host = 32 GiB, ctx = {2048, 8192, 32768},
-kv_type = {f32, q8_0}.  Run with --full for the extended matrix (more ctx points + q4_0).
+kv_type = {f32, q8_0}.  Run with --full for the extended matrix (more ctx points + q4_0 + f16).
 
 Usage:
   python tools/planner_parity.py [--full] [--models M1 M2 ...]
@@ -49,7 +49,7 @@ VRAM_QUICK = (8.0, 12.0)
 KV_QUICK = ("f32",)
 CTX_FULL = (2048, 8192, 32768, 131072)
 VRAM_FULL = (4.0, 8.0, 12.0, 24.0)
-KV_FULL = ("f32", "q8_0", "q4_0")
+KV_FULL = ("f32", "q8_0", "q4_0", "f16")
 HOST_GIB = 32.0
 ROW_CAP = 512
 

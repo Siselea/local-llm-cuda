@@ -129,6 +129,7 @@ int cmd_info(const std::string& path, bool json_mode) {
     w.key("f32"); w.uinteger(placement::kv_bytes_per_token(m, 0));
     w.key("q8_0"); w.uinteger(placement::kv_bytes_per_token(m, 1));
     w.key("q4_0"); w.uinteger(placement::kv_bytes_per_token(m, 2));
+    w.key("f16"); w.uinteger(placement::kv_bytes_per_token(m, 3));
     w.end_obj();
     w.key("mtp_layers"); w.integer(m.mtp_layers);
     w.key("quant_mix"); w.begin_obj();
@@ -522,7 +523,7 @@ void usage() {
                "commands:\n"
                "  info   <model>                 parsed IR summary + validation\n"
                "  ir     <model> [--out FILE]    export the full IR as JSON\n"
-               "  plan   <model> [--ctx N] [--vram-gib F] [--host-gib F] [--kv-type f32|q8_0|q4_0]\n"
+               "  plan   <model> [--ctx N] [--vram-gib F] [--host-gib F] [--kv-type f32|q8_0|q4_0|f16]\n"
                "                                 budget / per-layer placement plan + placement decision\n"
                "  run    <model> --ids 1,2,3 [--n 8]\n"
                "                                 greedy generate N tokens (interactive when tty)\n"
@@ -654,10 +655,13 @@ int kv_type_from_name(const std::string& raw) {
   for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
   if (s == "q8_0" || s == "q8" || s == "8" || s == "1") return 1;
   if (s == "q4_0" || s == "q4" || s == "4" || s == "2") return 2;
+  if (s == "f16" || s == "fp16" || s == "16" || s == "half" || s == "3") return 3;
   return 0;  // f32 / auto / anything else
 }
 
-std::string kv_name(int t) { return t == 1 ? "q8_0" : (t == 2 ? "q4_0" : "f32"); }
+std::string kv_name(int t) {
+  return t == 1 ? "q8_0" : (t == 2 ? "q4_0" : (t == 3 ? "f16" : "f32"));
+}
 
 int kv_type_from_cfg() { return kv_type_from_name(engine::config::Config::get().get_string("kv_type")); }
 
@@ -1141,13 +1145,14 @@ int main(int argc, char** argv) {
       else if (a == "--kv-bpe")
         throw std::runtime_error(
             "--kv-bpe was removed: the plan now accounts the KV layout the runner really "
-            "allocates; use --kv-type {f32,q8_0,q4_0}");
+            "allocates; use --kv-type {f32,q8_0,q4_0,f16}");
       else if (a == "--kv-type") {
         const std::string v = need("--kv-type");
         if (v == "f32" || v == "0") kv_type = 0;
         else if (v == "q8_0" || v == "q8" || v == "1") kv_type = 1;
         else if (v == "q4_0" || v == "q4" || v == "2") kv_type = 2;
-        else throw std::runtime_error("--kv-type expects f32|q8_0|q4_0 (or 0|1|2), got " + v);
+        else if (v == "f16" || v == "16" || v == "half" || v == "3") kv_type = 3;
+        else throw std::runtime_error("--kv-type expects f32|q8_0|q4_0|f16 (or 0|1|2|3), got " + v);
       }
       else if (a == "--vram-gib") {
         vram = std::stod(need("--vram-gib"));
