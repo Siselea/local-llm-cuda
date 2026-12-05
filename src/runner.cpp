@@ -42,6 +42,128 @@ void read_exact(std::ifstream& f, void* dst, size_t bytes, const std::string& wh
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Expert routing trace (ENGINE_EXPERT_TRACE=<path>; disabled by default)
+// ---------------------------------------------------------------------------
+// Per (layer, expert) selection counts.  The host-router path counts on the host; the
+// device-router path accumulates in a device buffer (one atomicAdd per routed slot) that
+// is merged into the same host histogram when the runner is destroyed (or on an explicit
+// dump).  When the env var is unset nothing is allocated, no extra kernel is launched and
+// the only cost is one cached-bool check at the routing sites.
+namespace {
+
+struct ExpertTraceState {
+  bool inited = false;
+  bool on = false;
+  bool dumped = false;
+  std::string path;
+  int n_layer = 0, ne = 0, topk = 0;
+  int64_t tokens = 0;
+  std::vector<int64_t> hist;   // [n_layer][ne]
+};
+
+ExpertTraceState& expert_trace_state() {
+  // Intentionally leaked: the atexit dumper may run after static destructors.
+  static ExpertTraceState* s = new ExpertTraceState();
+  return *s;
+}
+
+void expert_trace_dump_impl() {
+  ExpertTraceState& st = expert_trace_state();
+  if (!st.on || st.dumped || st.hist.empty() || st.path.empty()) return;
+  st.dumped = true;
+  std::ofstream f(st.path, std::ios::binary | std::ios::trunc);
+  if (!f) {
+    std::fprintf(stderr, "[trace] cannot write %s\n", st.path.c_str());
+    return;
+  }
+  f << "{\n  \"tokens\": " << st.tokens << ",\n"
+    << "  \"n_layer\": " << st.n_layer << ",\n"
+    << "  \"n_expert\": " << st.ne << ",\n"
+    << "  \"topk\": " << st.topk << ",\n  \"layers\": [";
+  bool first = true;
+  for (int l = 0; l < st.n_layer; ++l) {
+    const int64_t* row = st.hist.data() + static_cast<size_t>(l) * static_cast<size_t>(st.ne);
+    int64_t total = 0;
+    for (int e = 0; e < st.ne; ++e) total += row[e];
+    if (total == 0) continue;
+    std::vector<int> order(static_cast<size_t>(st.ne));
+    for (int e = 0; e < st.ne; ++e) order[static_cast<size_t>(e)] = e;
+    const int top_n = std::min(16, st.ne);
+    std::partial_sort(order.begin(), order.begin() + top_n, order.end(),
+                      [row](int a, int b) { return row[a] > row[b]; });
+    f << (first ? "\n" : ",\n");
+    first = false;
+    f << "    {\"layer\": " << l << ", \"total\": " << total << ", \"hist\": [";
+    for (int e = 0; e < st.ne; ++e) {
+      if (e) f << ", ";
+      f << row[e];
+    }
+    f << "], \"top16\": [";
+    for (int i = 0; i < top_n; ++i) {
+      if (i) f << ", ";
+      f << order[static_cast<size_t>(i)];
+    }
+    f << "]}";
+  }
+  f << "\n  ]\n}\n";
+  f.close();
+  std::fprintf(stderr, "[trace] wrote %s (tokens=%lld, layers=%d, ne=%d, topk=%d)\n",
+               st.path.c_str(), static_cast<long long>(st.tokens), st.n_layer, st.ne,
+               st.topk);
+}
+
+bool expert_trace_on() {
+  ExpertTraceState& st = expert_trace_state();
+  if (!st.inited) {
+    st.inited = true;
+    const char* p = std::getenv("ENGINE_EXPERT_TRACE");
+    if (p && *p) {
+      st.on = true;
+      st.path = p;
+      std::atexit(expert_trace_dump_impl);
+    }
+  }
+  return st.on;
+}
+
+void expert_trace_ensure(int n_layer, int ne, int topk) {
+  ExpertTraceState& st = expert_trace_state();
+  if (!st.on || st.n_layer == n_layer) return;
+  st.n_layer = n_layer;
+  st.ne = ne;
+  st.topk = topk;
+  st.hist.assign(static_cast<size_t>(n_layer) * static_cast<size_t>(ne), 0);
+}
+
+inline void expert_trace_add(int layer, int e) {
+  ExpertTraceState& st = expert_trace_state();
+  if (!st.on || layer < 0 || layer >= st.n_layer || e < 0 || e >= st.ne) return;
+  ++st.hist[static_cast<size_t>(layer) * static_cast<size_t>(st.ne) + static_cast<size_t>(e)];
+}
+
+void expert_trace_note_tokens(int64_t n) {
+  ExpertTraceState& st = expert_trace_state();
+  if (st.on) st.tokens += n;
+}
+
+// Merge the device-router histogram (raw [n_layer][ne] ints) into the host one.
+void expert_trace_merge_device(const int* dev, int n_layer, int ne) {
+  ExpertTraceState& st = expert_trace_state();
+  if (!st.on || !dev) return;
+  if (st.n_layer != n_layer || st.ne != ne) expert_trace_ensure(n_layer, ne, st.topk);
+  for (int l = 0; l < n_layer; ++l)
+    for (int e = 0; e < ne; ++e)
+      st.hist[static_cast<size_t>(l) * static_cast<size_t>(ne) + static_cast<size_t>(e)] +=
+          dev[static_cast<size_t>(l) * static_cast<size_t>(ne) + static_cast<size_t>(e)];
+}
+
+}  // namespace
+
+bool expert_trace_enabled() { return expert_trace_on(); }
+void expert_trace_dump() { expert_trace_dump_impl(); }
+
+
+// ---------------------------------------------------------------------------
 // Geometry helpers shared with tests/test_kernel_bounds.cpp (extern on purpose).
 // ---------------------------------------------------------------------------
 // Device top-k head: each block scans a contiguous logits slice and keeps the best k in
@@ -291,6 +413,27 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                  "[kv] kv_type requested but MLA models keep the f32 MLA cache "
                  "(no quantized MLA kernels) -> f32\n");
     kv_type_ = 0;
+  }
+  if (expert_trace_on()) {
+    // Allocation has to happen before any graph capture: cudaMalloc inside a capture is
+    // illegal.  Tracing is a diagnostic mode, so graphs are disabled while it is on.
+    expert_trace_ensure(ir_.n_layer, ir_.moe.n_expert,
+                        ir_.moe.n_expert_used > 0 ? ir_.moe.n_expert_used : 1);
+    expert_trace_dev_ = cuda::Buffer(static_cast<size_t>(ir_.n_layer) *
+                                     static_cast<size_t>(ir_.moe.n_expert) * sizeof(int));
+    expert_trace_dev_ne_ = ir_.moe.n_expert;
+    expert_trace_dev_ready_ = true;
+    // Trace mode forces the host-routed path (graphs off, device router off).  The ids
+    // are identical either way, and this keeps the diagnostics out of graph capture /
+    // replay (the device histogram kernel is kept for future use, see F16-KV /
+    // EXPERT-SKEW-PLAN notes).
+    use_graph_ = false;
+    prefill_graph_ = false;
+    layer_graph_ = false;
+    dev_route_default_ = false;
+    std::fprintf(stderr,
+                 "[trace] expert routing trace enabled: %s (graphs/device-router off)\n",
+                 std::getenv("ENGINE_EXPERT_TRACE"));
   }
   derive_ctx_limit(max_seq_);
   prefill_rows_ = static_cast<int>(cfg.get_int("prefill_rows"));
@@ -545,6 +688,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_moegateup_ = mod_->kernel("moe_gateup_silu");
   k_modeown_ = mod_->kernel("moe_down_scatter");
   k_moeroute_ = mod_->kernel("moe_route");
+  k_expert_trace_ = mod_->kernel("expert_trace_topk");
   k_zerofill_ = mod_->kernel("zero_fill");
   k_routergemm_ = mod_->kernel("router_gemm");
   k_quantgemm_ = mod_->kernel("quant_gemm");
@@ -1459,6 +1603,19 @@ DenseRunner::~DenseRunner() {
   }
   if (cuda::capturing_active())
     std::fprintf(stderr, "[cuda] WARN capture still open at shutdown\n");
+  if (expert_trace_dev_ready_ && expert_trace_on()) {
+    try {
+      cuda::sync();
+      const size_t n =
+          static_cast<size_t>(ir_.n_layer) * static_cast<size_t>(expert_trace_dev_ne_);
+      std::vector<int> dev(n, 0);
+      expert_trace_dev_.download(dev.data(), n * sizeof(int));
+      expert_trace_merge_device(dev.data(), ir_.n_layer, expert_trace_dev_ne_);
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[trace] device histogram merge failed: %s\n", e.what());
+    }
+    expert_trace_dump();
+  }
   cuda::kprof_dump();
   prof_acc::dump();
 }
@@ -3071,6 +3228,7 @@ std::vector<float> DenseRunner::forward_impl(const std::vector<int>& tokens, int
       prefill_stream_gpu_ && n > 1 && n <= static_cast<int>(rows_) &&
       (prefill_stream_mode_ == 2 ||
        (prefill_stream_mode_ == 1 && n >= prefill_stream_min_tokens_));
+  if (expert_trace_on()) expert_trace_note_tokens(n);
   const auto fwd_t_entry = std::chrono::steady_clock::now();
   const auto acc_t_entry = std::chrono::steady_clock::now();
   prof_acc::tick_warm(n);
@@ -3691,6 +3849,14 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       for (int k = 0; k < topk; ++k) route[t].push_back({k, 1.f / static_cast<float>(topk)});
     }
   }
+  if (expert_trace_on()) {
+    expert_trace_ensure(ir_.n_layer, ne, topk);
+    if (!use_dev) {
+      // host-router path: count the selection table directly (one entry per routed slot)
+      for (int t = 0; t < n_tokens; ++t)
+        for (const auto& r : route[t]) expert_trace_add(layer, r.first);
+    }
+  }
   if (ENGINE_ENV_ON("ENGINE_DBG_DEVROUTE") && layer == 1) {
     std::fprintf(stderr, "[route-host] layer 1:");
     for (int t = 0; t < n_tokens && t < 1; ++t)
@@ -3939,8 +4105,8 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       dev_route_auto;
   const int gpu_n_dr = (L.cpu_begin >= 0 && L.cpu_begin <= ne) ? L.cpu_begin
                                                               : ((gpu_experts_ < 0) ? ne : ne);
-  if (dev_route_env && gpu_n_dr == ne && device_route_supported(ne) && L.all_ptr_idx >= 0 &&
-      k_moeroute_ && n_tokens <= 8) {
+  if (dev_route_env && !expert_trace_on() && gpu_n_dr == ne && device_route_supported(ne) &&
+      L.all_ptr_idx >= 0 && k_moeroute_ && n_tokens <= 8) {
     auto type_id = [](const std::string& t) {
       if (t == "Q4_K") return 0;
       if (t == "Q5_K") return 1;
@@ -3992,6 +4158,21 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
           slot_w_.download(hw.data(), hw.size() * 4);
           std::fprintf(stderr, "[devroute]   route ok: act=%zu e0=%d t0=%d w0=%.4f\n",
                        moe_gact_.size(), he[0], ht[0], hw[0]);
+        }
+        if (expert_trace_on()) {
+          const int n_layer = ir_.n_layer;
+          expert_trace_ensure(n_layer, ne, topk);
+          if (!expert_trace_dev_ready_ || expert_trace_dev_ne_ != ne) {
+            expert_trace_dev_ = cuda::Buffer(static_cast<size_t>(n_layer) *
+                                             static_cast<size_t>(ne) * sizeof(int));
+            expert_trace_dev_ne_ = ne;
+            expert_trace_dev_ready_ = true;
+          }
+          void* pe = slot_exp_.data();
+          void* ph = expert_trace_dev_.data();
+          int nn = nact, lr = layer, nen = ne;
+          void* ta[] = {&pe, &ph, &nn, &lr, &nen};
+          cuda::launch(k_expert_trace_, (nact + 127) / 128, 1, 1, 128, 1, 1, 0, ta);
         }
       }
       {
