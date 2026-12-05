@@ -85,6 +85,7 @@ if [ -x ./build/test_kv_f16.exe ]; then ./build/test_kv_f16.exe || fail=1; else 
 if [ -x ./build/test_kernel_bounds.exe ]; then ./build/test_kernel_bounds.exe || fail=1; else echo "missing build/test_kernel_bounds.exe"; fail=1; fi
 if [ -x ./build/test_prefill_attn_gqa.exe ]; then ./build/test_prefill_attn_gqa.exe || fail=1; else echo "missing build/test_prefill_attn_gqa.exe"; fail=1; fi
 if [ -x ./build/test_prefill_attn_gqa_quant.exe ]; then ./build/test_prefill_attn_gqa_quant.exe || fail=1; else echo "missing build/test_prefill_attn_gqa_quant.exe"; fail=1; fi
+if [ -x ./build/test_prefill_attn_gqa_f16.exe ]; then ./build/test_prefill_attn_gqa_f16.exe || fail=1; else echo "missing build/test_prefill_attn_gqa_f16.exe"; fail=1; fi
 if [ -x ./build/test_moe_grouped.exe ]; then ./build/test_moe_grouped.exe || fail=1; else echo "missing build/test_moe_grouped.exe"; fail=1; fi
 if [ -x ./build/test_kv_quant_heads.exe ]; then ./build/test_kv_quant_heads.exe || fail=1; else echo "missing build/test_kv_quant_heads.exe"; fail=1; fi
 if [ -x ./build/test_q35_geometry.exe ]; then ./build/test_q35_geometry.exe || fail=1; else echo "missing build/test_q35_geometry.exe"; fail=1; fi

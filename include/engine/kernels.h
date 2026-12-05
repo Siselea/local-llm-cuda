@@ -4471,6 +4471,87 @@ __device__ __forceinline__ float kvq_h2f(unsigned short h) {
   return f;
 }
 
+// f16 KV version of attn_tiled_pre_gqa2x4 (design: F16-KV-DESIGN.md §P2).  Same
+// 2-warps-per-query-row x 4-row block layout and identical math/order as the f32 kernel;
+// only the K/V reads change: rows are D f16 values (D*2 bytes), so a lane's 8 dims are
+// one 16 B aligned load (kv16_load_el) followed by 8 hardware cvt -- half the K/V DRAM
+// traffic of the f32 path.  D must be 256 and rep 8 (dispatch guarantees this).
+extern "C" __global__ void attn_tiled_pre_gqa2x4_h(const float* __restrict__ q,
+                                                   const unsigned short* __restrict__ Kh,
+                                                   const unsigned short* __restrict__ Vh,
+                                                   float* __restrict__ out,
+                                                   const int* __restrict__ pstart,
+                                                   int n_tokens, int n_head, int n_kv, int D,
+                                                   int max_seq, int rep) {
+  const int hkv = blockIdx.y;
+  const int w = threadIdx.x >> 5;
+  const int rpb = blockDim.x >> 6;   // rows per block = warps / 2
+  const int i = blockIdx.x * rpb + (w >> 1);
+  const int head_base = (w & 1) * 4;
+  if (i >= n_tokens) return;
+  const int lane = threadIdx.x & 31;
+  const int qpos = *pstart + i;
+  const float scale = rsqrtf((float)D);
+  const int e0 = lane * 8;
+  const long long row0 = (long long)hkv * max_seq;
+  constexpr int R = 4;
+  float qr[R][8];
+  float acc[R][8];
+  float m[R], s[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float* qh = q + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float4 q0 = *reinterpret_cast<const float4*>(qh);
+    const float4 q1 = *reinterpret_cast<const float4*>(qh + 4);
+    qr[r][0] = q0.x; qr[r][1] = q0.y; qr[r][2] = q0.z; qr[r][3] = q0.w;
+    qr[r][4] = q1.x; qr[r][5] = q1.y; qr[r][6] = q1.z; qr[r][7] = q1.w;
+    m[r] = -1e30f;
+    s[r] = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[r][e] = 0.f;
+  }
+  for (int j = 0; j <= qpos; ++j) {
+    const unsigned short* kp = Kh + (row0 + j) * D + e0;
+    const unsigned short* vp = Vh + (row0 + j) * D + e0;
+    float kv[8], vv[8];
+    kv16_load_el(kp, 0, 8, kv);
+    kv16_load_el(vp, 0, 8, vv);
+    float dots[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+      dots[r] = qr[r][0] * kv[0] + qr[r][1] * kv[1] + qr[r][2] * kv[2] +
+                qr[r][3] * kv[3] + qr[r][4] * kv[4] + qr[r][5] * kv[5] +
+                qr[r][6] * kv[6] + qr[r][7] * kv[7];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+      for (int r = 0; r < R; ++r) dots[r] += __shfl_xor_sync(0xffffffffu, dots[r], off);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float dot = dots[r] * scale;
+      if (dot > m[r]) {
+        const float corr = expf(m[r] - dot);
+        s[r] *= corr;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[r][e] *= corr;
+        m[r] = dot;
+      }
+      const float p = expf(dot - m[r]);
+      s[r] += p;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) acc[r][e] += p * vv[e];
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    float* op = out + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float inv = s[r] > 0.f ? 1.f / s[r] : 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) op[e] = acc[r][e] * inv;
+  }
+}
+
 extern "C" __global__ void attn_tiled_pre_gqa2x4_q(const float* __restrict__ q,
                                                    const unsigned char* __restrict__ Kq,
                                                    const unsigned char* __restrict__ Vq,
