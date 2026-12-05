@@ -618,6 +618,11 @@ class DenseRunner {
   bool prefill_stream_gpu_ = false;
   bool prefill_stream_active_ = false;
   void* prefill_stream_copy_ = nullptr;          // dedicated H2D copy stream
+  // Dedicated compute stream: the legacy default stream implicitly synchronises with all
+  // blocking streams, which serialised the H2D copy of layer k+2 with the compute of
+  // layer k+1.  A separate current stream + device-side event waits remove that coupling.
+  void* prefill_stream_main_ = nullptr;
+  void* prefill_stream_prev_stream_ = nullptr;
   cuda::Event prefill_stream_ev_[2];             // copy-complete events (per slot)
   bool prefill_stream_ev_live_[2] = {false, false};
   cuda::Event prefill_stream_done_ev_[2];        // compute-done events (per slot)
@@ -634,6 +639,7 @@ class DenseRunner {
   int prefill_stream_installed_ = -1;
   int prefill_stream_installed_k_ = -1;
   int prefill_stream_saved_cpu_begin_ = -1;
+  int prefill_stream_layer_limit_ = -1;   // debug: stream only the first N CPU layers
   void prefill_stream_activate();
   void prefill_stream_deactivate();
   void prefill_stream_schedule_upload(int k);
