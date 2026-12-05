@@ -194,6 +194,16 @@ else
   echo "skip f16 KV planner accounting (needs MODEL_DIR + 9B model)"
 fi
 
+# Deterministic decode gate: the same prompt must produce identical greedy tokens across
+# runs (fixed-order MoE down-scatter / split-K GEMV; docs/reports/VERIFY-DETERMINISM.md).
+if [ -x ./build/det_probe.exe ] && [ -x ./build/test_gen.exe ]; then
+  echo
+  echo "== determinism gate =="
+  bash tools/check_determinism.sh || fail=1
+else
+  echo "skip determinism gate (missing build/det_probe.exe or test_gen.exe)"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "ALL GREEN"

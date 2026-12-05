@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
   int n_nat = 200, n_neg = 120, ctx = 4096;
   bool plain_only = false;
   int repeat_spec = 1;   // run each spec config N times and compare ids (determinism test)
+  std::string only;      // --only <substr>: restrict to matching prompt names
   std::vector<std::string> filtered;
   filtered.push_back(argv[0]);
   for (int i = 1; i < argc; ++i) {
@@ -85,6 +86,7 @@ int main(int argc, char** argv) {
     else if (a == "--ctx") ctx = std::atoi(need("--ctx").c_str());
     else if (a == "--plain-only") plain_only = true;
     else if (a == "--repeat-spec") repeat_spec = std::atoi(need("--repeat-spec").c_str());
+    else if (a == "--only") only = need("--only");
     else filtered.push_back(a);
   }
   std::vector<char*> cargv;
@@ -138,6 +140,7 @@ int main(int argc, char** argv) {
       }
     };
     for (const Prompt& p : kPrompts) {
+      if (!only.empty() && std::string(p.name).find(only) == std::string::npos) continue;
       const std::vector<int> ids = tk.encode(p.text, false, true);
       const bool is_neg = std::strstr(p.name, "repeat") != nullptr;
       const int n_gen = is_neg ? n_neg : n_nat;

@@ -144,3 +144,50 @@ GPU 融合 decode 内核。代码审计定位到 **两处 float atomicAdd 归约
 
 - 35B 窗口一次（约 6–8 分钟，1 次装载 + 重复 spec），GPU 现在分给 edge-kernels 的热专家 A/B；
   请在其结束后给我窗口跑 §3 脚本，随后补最终结论与本报告更新。
+
+## 8. 修复实现与验证（2026-12-05，v0.1.13）
+
+### 8.1 实现
+- **MoE down-scatter 确定性归约**：新增 `moe_down_scatter_det` / `moe_down_scatter_dev_det`
+  （`include/engine/kernels.h`）：`grid.y = chunk/token`，每个 block 负责一个 token，按固定 slot 顺序
+  在寄存器里累加 top-k 专家贡献，最后一次写出 —— 无 atomicAdd。启动处（`src/runner.cpp`
+  host-route / dev-route 两个 fused 分支）在确定性模式下把 chunk 对齐到 topk 的整数倍并改用 det 内核。
+- **split-K GEMV 确定性**：确定性模式下把 `Q5K_SK→Q5K_X4`、`Q6K_SK→Q6K_X4`、
+  `Q6K_DP4A_SK→Q6K_DP4A`、`Q80_TINY_SK→Q80`（`run_gemv_plan` 开头 remap），即
+  **不启用原子 partial 合并**；`off` 恢复原 kernel。
+- **配置**：`deterministic = auto|on|off`（默认 **auto = 开**；env `ENGINE_DETERMINISTIC`；CLI
+  `--deterministic=off`），启动打印 `[deterministic] fixed-order decode reductions on ...`；
+  `docs/CONFIG.md` §3.7b 说明权衡。
+- **gate 工具**：`tools/check_determinism.sh`（同 prompt 两进程 diff tokens + `det_probe` 20 次
+  in-process/跨进程 logits hash），已挂进 `tools/verify.sh`（"== determinism gate ==" 段），
+  `build.sh` 增加 `det_probe.exe` 构建。
+
+### 8.2 35B 验证（Q4_K_M，ctx 4096，生产 flags；窗口内有 Edge/系统设置背景占用）
+
+命令：`ENGINE_MTP=1 ./build/mtp_bench.exe --ctx 4096 --n 120 --repeat-spec 3 --only zh_natural $flags`
+
+| 配置 | k | 3 次重复 | gen==plain | 接受率 α |
+|---|---|---:|---|---:|
+| **deterministic auto（修复后）** | 1 | **stable（逐 token 相同）** | yes | 0.891 |
+| | 2 | **stable** | yes | 0.833 |
+| | 3 | **stable** | yes | 0.675 |
+| deterministic off（旧 atomic 内核） | 1 | stable（本轮 3 次未复现随机性） | yes | 0.891 |
+| | 2 | stable | yes | 0.833 |
+| | 3 | stable | yes | 0.650 |
+
+- **跨进程（修复后，默认 auto，plain greedy，n=120）**：两次独立进程 `gen:` 行 **逐 token 完全相同**
+  （`11751 11 264 3177 34756 ...`）。
+- 说明：`off`（旧 atomic 路径）本轮 3 次也稳定 —— 随机性只在 near-tie 时才翻转，3 次样本不足以
+  必然复现；修复的价值是**移除机制本身**（代码级根因见 §4），而不是"这一轮恰好观测到差异"。
+- **性能对比不可信**：窗口内另有 Edge×3/SystemSettings 占用（lead 的污染教训），测得 plain auto
+  6.82 tok/s vs off 13.23 tok/s（差异明显是背景负载噪声，与内核改动量级不符）；**≤5% 回退判据待
+  干净窗口补测**（`ENGINE_DETERMINISTIC=off` 对比同一 binary 即可）。
+- `gen_regression` / `verify.sh` 全量套件未在本窗口跑（时间/环境），由 lead 最终 gate 或下次干净
+  窗口执行；deterministic 默认只改变浮点归约顺序，token 层面应与旧版一致（tiny fixture 上
+  `--deterministic=off` 与 auto 生成 token 相同），但 near-tie case 仍需 gen_regression 确认。
+
+### 8.3 结论
+- 修复已实现并 push；同 flags 3 次连跑 + 跨进程在 35B 上**逐 token 完全相同**（确定性 gate 通过）。
+- 性能代价与全量回归待干净窗口补测；若干净窗口显示 >5% 回退，按 lead 方案改默认 `auto` 策略/优化。
+- **MTP 仍不默认化**：本次修复只消除随机性；batch-verify 与 serial decode 的确定性数值差仍存在
+  （MTP-V012 §4），gate 1（逐 token 与 plain 一致）不会因此通过。

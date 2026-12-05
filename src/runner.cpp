@@ -243,6 +243,11 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   cuda::set_stream(stream_);
   cublas::set_stream(stream_);
   auto& cfg = engine::config::Config::get();
+  deterministic_ = engine::config::deterministic_mode();
+  if (deterministic_)
+    std::fprintf(stderr,
+                 "[deterministic] fixed-order decode reductions on (MoE down-scatter + "
+                 "split-K GEMV); pass --deterministic=off for the fastest kernels\n");
   {
     // Prefill expert streaming (P/D split): auto = only for MoE models that have to offload
     // experts to the CPU and prompts of at least prefill_stream_min_tokens.  The config
@@ -712,6 +717,8 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_quantx_i8_ = mod_->kernel("quant_x_i8");
   k_moegateupdev_ = mod_->kernel("moe_gateup_silu_dev");
   k_modeowndev_ = mod_->kernel("moe_down_scatter_dev");
+  k_modeown_det_ = mod_->kernel("moe_down_scatter_det");
+  k_modeowndev_det_ = mod_->kernel("moe_down_scatter_dev_det");
   k_ropeinter_ = mod_->kernel("rope_interleaved");
   k_moeshgate_ = mod_->kernel("moe_shared_gate");
   k_mlaqreorder_ = mod_->kernel("mla_q_reorder");
@@ -4099,7 +4106,11 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
         auto slot_off = [](void* base, long long bytes) {
           return static_cast<void*>(static_cast<unsigned char*>(base) + bytes);
         };
-        const int slots_per_launch = moe_slots_per_launch(1);
+        const int topk = ir_.moe.n_expert_used;
+        const bool det_down = deterministic_ && k_modeown_det_ != nullptr;
+        const int slots_per_launch =
+            det_down ? std::max(topk, (moe_slots_per_launch(topk) / topk) * topk)
+                     : moe_slots_per_launch(1);
         for (int slot0 = 0; slot0 < nact; slot0 += slots_per_launch) {
           const int chunk = std::min(slots_per_launch, nact - slot0);
           {
@@ -4121,8 +4132,15 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
                                 static_cast<long long>(slot0) * expert_inter_ * 4);
             void* po = xout_.data();
             int hid = hidden_, inter = expert_inter_, td = type_d;
-            void* args[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td};
-            cuda::launch(k_modeown_, (hidden_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
+            if (det_down) {
+              int tk = topk;
+              void* dargs[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td, &tk};
+              cuda::launch(k_modeown_det_, (hidden_ + 7) / 8, chunk / topk, 1, 256, 1, 1, 0,
+                           dargs);
+            } else {
+              void* args[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td};
+              cuda::launch(k_modeown_, (hidden_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
+            }
           }
         }
         fused_done = true;
@@ -4226,7 +4244,10 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
         auto slot_off = [](void* base, long long bytes) {
           return static_cast<void*>(static_cast<unsigned char*>(base) + bytes);
         };
-        const int slots_per_launch = moe_slots_per_launch(topk);
+        const bool det_down = deterministic_ && k_modeowndev_det_ != nullptr;
+        const int slots_per_launch =
+            det_down ? std::max(topk, (moe_slots_per_launch(topk) / topk) * topk)
+                     : moe_slots_per_launch(topk);
         for (int slot0 = 0; slot0 < nact; slot0 += slots_per_launch) {
           const int chunk = std::min(slots_per_launch, nact - slot0);
           {
@@ -4249,8 +4270,15 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
                                 static_cast<long long>(slot0) * expert_inter_ * 4);
             void* po = xout_.data();
             int hid = hidden_, inter = expert_inter_, t3 = td;
-            void* args[] = {&pd, &pe, &pt, &pw, &pa, &po, &hid, &inter, &t3};
-            cuda::launch(k_modeowndev_, (hidden_ + 31) / 32, chunk, 1, 256, 1, 1, 0, args);
+            if (det_down) {
+              int tk = topk;
+              void* dargs[] = {&pd, &pe, &pt, &pw, &pa, &po, &hid, &inter, &t3, &tk};
+              cuda::launch(k_modeowndev_det_, (hidden_ + 31) / 32, chunk / topk, 1, 256, 1,
+                           1, 0, dargs);
+            } else {
+              void* args[] = {&pd, &pe, &pt, &pw, &pa, &po, &hid, &inter, &t3};
+              cuda::launch(k_modeowndev_, (hidden_ + 31) / 32, chunk, 1, 256, 1, 1, 0, args);
+            }
           }
         }
         if (ENGINE_ENV_ON("ENGINE_DBG_DEVROUTE")) {
@@ -5118,7 +5146,20 @@ void DenseRunner::run_gemv_plan(const GemvChoice& c, const QTensor& w, cuda::Buf
   void* py = out.data();
   int nin = w.n_in, nout = w.n_out;
   void* args[] = {&pw, &px, &py, &nin, &nout};
-  switch (c.plan) {
+  // Deterministic mode: the split-K plans combine their partials with float atomicAdd, so
+  // the sum order (and therefore the last bits) depends on block scheduling.  Remap them
+  // to the fixed-order non-atomic variants for bit-reproducible greedy output.
+  GemvPlan plan = c.plan;
+  if (deterministic_) {
+    switch (plan) {
+      case GemvPlan::Q5K_SK: plan = GemvPlan::Q5K_X4; break;
+      case GemvPlan::Q6K_SK: plan = GemvPlan::Q6K_X4; break;
+      case GemvPlan::Q6K_DP4A_SK: plan = GemvPlan::Q6K_DP4A; break;
+      case GemvPlan::Q80_TINY_SK: plan = GemvPlan::Q80; break;
+      default: break;
+    }
+  }
+  switch (plan) {
     case GemvPlan::kNone:
       break;
     case GemvPlan::Q4K:
@@ -5171,14 +5212,14 @@ void DenseRunner::run_gemv_plan(const GemvChoice& c, const QTensor& w, cuda::Buf
         void* qargs[] = {&pxf, &pq, &pdx, &pxs8, &nni};
         cuda::launch(k_quantx_i8_, (w.n_in + 31) / 32, 1, 1, 32, 1, 1, 0, qargs);
       }
-      if (c.plan == GemvPlan::Q5K_DP4A_S) {
+      if (plan == GemvPlan::Q5K_DP4A_S) {
         void* sargs[] = {&pw, &pq, &pdx, &pxs8, &py, &nin, &nout};
         const size_t shx = 3 * static_cast<size_t>(w.n_in);
         cuda::launch(gemv_q5k_dp4a_s_, (w.n_out + 31) / 32, 1, 1, 256, 1, 1, shx, sargs);
-      } else if (c.plan == GemvPlan::Q5K_DP4A) {
+      } else if (plan == GemvPlan::Q5K_DP4A) {
         void* sargs[] = {&pw, &pq, &pdx, &pxs8, &py, &nin, &nout};
         cuda::launch(gemv_q5k_dp4a_, (w.n_out + 31) / 32, 1, 1, 256, 1, 1, 0, sargs);
-      } else if (c.plan == GemvPlan::Q6K_DP4A) {
+      } else if (plan == GemvPlan::Q6K_DP4A) {
         void* sargs[] = {&pw, &pq, &pdx, &py, &nin, &nout};
         cuda::launch(gemv_q6k_dp4a_, (w.n_out + 7) / 8, 1, 1, 256, 1, 1, 0, sargs);
       } else {

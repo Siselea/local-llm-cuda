@@ -276,6 +276,13 @@ const OptionDef kDefs[] = {
      Type::Bool, "true", 0, 0,
      "populate the MTP layer's own attention history for the prompt in one batched pass "
      "(otherwise the draft layer attends over a zeroed KV window and acceptance drops)"},
+    {"deterministic", "ENGINE_DETERMINISTIC", "deterministic", false, false, Type::String,
+     "auto", 0, 0,
+     "bit-reproducible greedy decode: auto|on|off.  auto (default) and on replace the two "
+     "float atomicAdd reductions of the decode path (MoE down-scatter over the top-k "
+     "experts, split-K GEMV) with fixed-order reductions so the same prompt always emits "
+     "the same tokens across runs; off restores the previous fastest kernels, which can "
+     "flip near-tie arg-maxes between runs (see docs/reports/VERIFY-DETERMINISM.md)."},
     {"dp4a", "ENGINE_DP4A", "dp4a", false, false, Type::Bool, "false",
      0, 0, "experimental dp4a GEMV for Q8_0/Q5_0"},
     {"row_threshold", "ENGINE_ROW_THRESHOLD", "row-threshold", true, false, Type::Int, "2048",
@@ -1198,5 +1205,11 @@ const char* mtp_mode_name(MtpMode m) {
     default: return "auto";
   }
 }
-}  // namespace config
+
+bool deterministic_mode() {
+  std::string v = Config::get().get_string("deterministic");
+  for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (v == "0" || v == "off" || v == "false" || v == "no" || v == "none") return false;
+  return true;  // "auto" and "on"
+}}  // namespace config
 }  // namespace engine

@@ -781,6 +781,11 @@ class DenseRunner {
   void* k_moegateupdev_ = nullptr;
   void* k_modeowndev_ = nullptr;
   void* k_modeown_ = nullptr;
+  void* k_modeowndev_det_ = nullptr;
+  void* k_modeown_det_ = nullptr;
+  // deterministic decode reductions (config deterministic = auto|on|off): fixed-order
+  // MoE down-scatter + split-K GEMV fallbacks instead of float atomicAdd reductions.
+  bool deterministic_ = true;
   void* k_gemvf32_ = nullptr;
   int n_tokens_cur_ = 1;   // tokens in the current forward (f32 GEMV dispatch)
   int dbg_matvec_ = 0;

@@ -373,6 +373,15 @@ launcher 的“上下文长度”是可编辑数字框（1..1048576）+ 对数�
 
 ---
 
+### 3.7b 可复现解码（`--deterministic`）
+
+| key | CLI | env | 类型 | 默认 | 说明 |
+|---|---|---|---|---|---|
+| `deterministic` | `--deterministic` / `--deterministic=auto\|on\|off` | `ENGINE_DETERMINISTIC` | string | `auto` | `auto`/`on`：decode 的两处浮点归约改成固定顺序 —— MoE down-scatter 不再用 `atomicAdd` 合并 top-k 专家（改为每 token 一个 block、固定 slot 顺序累加），split-K GEMV 的 atomic partial 换成非原子变体。**同一 prompt 每次运行逐 token 相同**。`off`：恢复原最快 kernel（block 调度会改变浮点加法顺序，near-tie 时 argmax 可能每次不同）。见 `docs/reports/VERIFY-DETERMINISM.md`。 |
+
+**验证**：`bash tools/check_determinism.sh`（tiny fixture，verify.sh 已接入）；真实模型：
+`MODEL=<model.gguf> CTX=4096 IDS=1,2,3 N=32 bash tools/check_determinism.sh`。
+
 ### 3.8 MTP / 投机解码（`--mtp`）
 
 模型若带 **MTP（multi-token prediction）头**（GGUF 里 `blk.N.nextn.{eh_proj,enorm,hnorm,shared_head_norm}`

@@ -2354,6 +2354,59 @@ extern "C" __global__ void moe_down_scatter_dev(const unsigned char* const* __re
       atomicAdd(&xout[(long long)slot_tok[slot] * hidden + row0 + r], slot_w[slot] * v);
   }
 }
+// ---- deterministic down-scatter (config deterministic = auto|on) --------------
+// One block per token; the top-k expert contributions are accumulated in a fixed slot
+// order inside the block (no atomics).  Callers launch with grid.y = tokens-in-chunk and
+// keep the chunk a multiple of topk, so slot = token*topk + i.
+extern "C" __global__ void moe_down_scatter_det(const unsigned char* const* __restrict__ dptrs,
+                                                const int* __restrict__ idx,
+                                                const float* __restrict__ wts,
+                                                const float* __restrict__ act,
+                                                float* __restrict__ xout, int hidden, int inter,
+                                                int type_d, int topk) {
+  const int tok = blockIdx.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const long long row = blockIdx.x * 8 + warp;
+  if (row >= hidden) return;
+  float acc = 0.f;
+  for (int i = 0; i < topk; ++i) {
+    const int slot = tok * topk + i;
+    const float* ar = act + (long long)slot * inter;
+    const float v = warp_reduce(qrow_t(type_d, dptrs[slot], row, ar, inter, lane));
+    if (lane == 0) acc += wts[slot] * v;
+  }
+  if (lane == 0) xout[(long long)idx[tok * topk] * hidden + row] += acc;
+}
+
+extern "C" __global__ void moe_down_scatter_dev_det(
+    const unsigned char* const* __restrict__ dptrs, const int* __restrict__ slot_exp,
+    const int* __restrict__ slot_tok, const float* __restrict__ slot_w,
+    const float* __restrict__ act, float* __restrict__ xout, int hidden, int inter,
+    int type_d, int topk) {
+  const int tok = blockIdx.y;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const long long row0 = (long long)(blockIdx.x * (blockDim.x >> 5) + warp) * 4;
+  if (row0 >= hidden) return;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int i = 0; i < topk; ++i) {
+    const int slot = tok * topk + i;
+    const int e = slot_exp[slot];
+    const float* ar = act + (long long)slot * inter;
+    float va[4] = {0.f, 0.f, 0.f, 0.f};
+    qrows4_t(type_d, dptrs[e], row0, ar, inter, lane, hidden, va);
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const float v = warp_reduce(va[r]);
+      if (lane == 0) acc[r] += slot_w[slot] * v;
+    }
+  }
+  if (lane == 0) {
+    const int tok_row = slot_tok[tok * topk];
+    for (int r = 0; r < 4; ++r)
+      if (row0 + r < hidden) xout[(long long)tok_row * hidden + row0 + r] += acc[r];
+  }
+}
+// ------------------------------------------------------------------------------
 // Optional expert-routing histogram (ENGINE_EXPERT_TRACE): one atomicAdd per routed
 // slot.  Only launched when the trace is enabled, so the default path never touches it.
 extern "C" __global__ void expert_trace_topk(const int* __restrict__ slot_exp, int n,

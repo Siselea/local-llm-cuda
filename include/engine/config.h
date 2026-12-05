@@ -144,6 +144,9 @@ inline const std::string* kernel_override(const std::string& shape) {
 // boolean flag.
 enum class MtpMode { Off, Auto, On };
 MtpMode mtp_mode();
+// `deterministic` = auto|on|off: auto/on fix the float atomicAdd reductions of the decode
+// path (bit-reproducible greedy output); off restores the fastest kernels.
+bool deterministic_mode();
 const char* mtp_mode_name(MtpMode m);
 inline bool mtp_on() { return mtp_mode() == MtpMode::On; }
 
