@@ -155,7 +155,7 @@ int main(int argc, char** argv) {
     // ---- MTP speculative decoding -------------------------------------------
     // Same greedy contract as the loop below (a draft is only kept where the target
     // model's own arg-max agrees), so `gen:` must be identical to the plain path.
-    if (cfg.get_bool("mtp") && r.mtp_available()) {
+    if (engine::config::mtp_mode() == engine::config::MtpMode::On && r.mtp_available()) {
       runner::DenseRunner::SpecStats st;
       std::vector<int> sgen = r.spec_generate(ids, n_gen, &st);
       std::printf("gen:");

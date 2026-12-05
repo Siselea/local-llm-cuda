@@ -150,7 +150,7 @@ class DenseRunner {
   // Returns false when MTP is unavailable or the context is nearly exhausted;
   // the caller then falls back to the plain single-token loop.
   bool spec_begin(const std::vector<int>& prompt_ids, int first_token, int last_row);
-  bool spec_round(int k, std::vector<int>* emit);
+  bool spec_round(int k, std::vector<int>* emit, SpecStats* st = nullptr);
   void spec_end() { spec_active_ = false; }
   int spec_pending() const { return spec_pending_; }
 

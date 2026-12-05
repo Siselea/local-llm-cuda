@@ -50,7 +50,7 @@ void DenseRunner::load_mtp() {
   mtp_block_ = -1;
   if (ir_.mtp_block < 0 || ir_.mtp_layers <= 0) return;
   auto& cfg = engine::config::Config::get();
-  if (!cfg.get_bool("mtp")) return;
+  if (engine::config::mtp_mode() != engine::config::MtpMode::On) return;
   if (ir_.ssm.variant == "none") {
     std::fprintf(stderr,
                  "[mtp] MTP block detected (blk.%d) but this architecture has no qwen35 "
@@ -465,8 +465,11 @@ bool DenseRunner::spec_begin(const std::vector<int>& prompt_ids, int first_token
   return true;
 }
 
-bool DenseRunner::spec_round(int k, std::vector<int>* emit) {
+bool DenseRunner::spec_round(int k, std::vector<int>* emit, SpecStats* st) {
   if (!spec_active_ || !mtp_ok_ || !emit) return false;
+  if (st) *st = SpecStats{};
+  const auto t_round0 = std::chrono::steady_clock::now();
+  const int k_req = k;
   if (k < 1) k = 1;
   if (k > 3) k = 3;
   if (spec_pos_ + k + 2 >= max_seq_) {
@@ -487,6 +490,8 @@ bool DenseRunner::spec_round(int k, std::vector<int>* emit) {
   vt.push_back(spec_pending_);
   for (int i = 0; i < k; ++i) vt.push_back(drafts[static_cast<size_t>(i)]);
   verify_rows_forward(vt, spec_pos_);
+  const double verify_ms = std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - t_round0).count();
   int m = 0;
   while (m < k && verify_argmax_[static_cast<size_t>(m)] == drafts[static_cast<size_t>(m)])
     ++m;
@@ -504,6 +509,15 @@ bool DenseRunner::spec_round(int k, std::vector<int>* emit) {
   if (bonus < 0) {
     spec_active_ = false;
     return false;
+  }
+  if (st) {
+    st->k = k_req;
+    st->rounds = 1;
+    st->drafted = k;
+    st->accepted = m;
+    st->verify_fwd = 1;
+    st->verify_ms = verify_ms;
+    st->total_ms = verify_ms;
   }
   return true;
 }

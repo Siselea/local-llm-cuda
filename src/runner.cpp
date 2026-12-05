@@ -1126,7 +1126,19 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   // MTP / speculative-decoding block (only in models that ship a `nextn` layer).
   // Loaded last: the shared output head and every activation buffer already exist, so
   // the measured free VRAM decides GPU vs host placement of the MTP experts.
-  if (ir_.mtp_block >= 0 && engine::config::Config::get().get_bool("mtp")) load_mtp();
+  // MTP tri-state: `on` loads the draft block eagerly; `auto` (default) leaves it
+  // unloaded because the verify batch is not token-identical to plain greedy yet.
+  if (ir_.mtp_block >= 0) {
+    const engine::config::MtpMode mtp_mode = engine::config::mtp_mode();
+    if (mtp_mode == engine::config::MtpMode::On) {
+      load_mtp();
+    } else if (mtp_mode == engine::config::MtpMode::Auto) {
+      std::fprintf(stderr,
+                   "[mtp] auto disabled: verify path is not token-equivalent yet "
+                   "(use --mtp on); measured zh +24.6%% / en +7.0%% / repeat +5.0%% "
+                   "(docs/reports/MTP-V012.md)\n");
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------

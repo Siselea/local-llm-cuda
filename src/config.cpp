@@ -257,13 +257,14 @@ const OptionDef kDefs[] = {
      "reduce the decode logits row to the top-k on the device and transfer only k pairs "
      "(the full 0.4-1 MB row download costs ~0.27 ms/token on WDDM)"},
     // ---------------- MTP / speculative decoding ----------------
-    {"mtp", "ENGINE_MTP", "mtp", false, false, Type::Bool, "false", 0, 0,
-     "MTP (multi-token-prediction) greedy speculative decoding.  Needs a model that "
-     "ships a `nextn` block (ir.mtp_block); the draft prefix is only kept where the "
-     "target model's own arg-max agrees, so the emitted tokens are identical to the "
-     "plain greedy loop.  Measured: +2-4x acceptance on llama.cpp, but the speed-up "
-     "depends on how much cheaper a k+1-token verify batch is than k+1 decode steps"},
-    {"mtp_k", "ENGINE_MTP_K", "mtp-k", true, false, Type::Int, "2", 1, 3,
+    {"mtp", "ENGINE_MTP", "mtp", false, false, Type::String, "auto", 0, 0,
+     "MTP greedy speculative decoding: auto|on|off.  on = load the model's nextn (MTP) "
+     "block and use it for greedy generation; the draft prefix is kept only where the "
+     "target model's own arg-max agrees, but the k+1-row verify batch is not yet "
+     "token-identical to the plain greedy loop for long outputs (measured first "
+     "divergence at token 42-115, docs/reports/MTP-V012.md), so auto (default) stays "
+     "disabled and only logs that the block was found.  Use --mtp on to opt in."},
+{"mtp_k", "ENGINE_MTP_K", "mtp-k", true, false, Type::Int, "2", 1, 3,
      "chained MTP draft tokens per speculative round (1-3)"},
     {"mtp_gpu", "ENGINE_NO_MTP_GPU", "no-mtp-gpu", false, true, Type::Bool, "true", 0, 0,
      "keep the MTP block's routed experts in VRAM when they fit (falls back to the host "
@@ -1180,5 +1181,22 @@ void apply_win_priority() {
 #endif
 }
 
+
+MtpMode mtp_mode() {
+  std::string v = Config::get().get_string("mtp");
+  for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (v == "1" || v == "on" || v == "true" || v == "yes") return MtpMode::On;
+  if (v == "0" || v == "off" || v == "false" || v == "no" || v == "none" || v.empty())
+    return MtpMode::Off;
+  return MtpMode::Auto;
+}
+
+const char* mtp_mode_name(MtpMode m) {
+  switch (m) {
+    case MtpMode::On: return "on";
+    case MtpMode::Off: return "off";
+    default: return "auto";
+  }
+}
 }  // namespace config
 }  // namespace engine

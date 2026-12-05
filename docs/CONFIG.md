@@ -384,12 +384,15 @@ launcher 的“上下文长度”是可编辑数字框（1..1048576）+ 对数�
 2. **verify**：把 `[t_next, d_1..d_k]` 一次批前向送给目标模型，逐行取 arg-max；
 3. **accept**：只有与目标模型自身 arg-max 完全一致的最长 draft 前缀被保留，否则丢弃。
 
-⇒ 输出 token 序列与纯贪心**逐 token 完全一致**（投机解码是无损的，draft 只影响速度不影响结果）。
-能力判定只看 `ir.mtp_block >= 0`（"有没有 nextn 层"），不做模型名特判。
+6. **但（2026-12 实测）**：k+1 行 batch verify 的数值路径与单 token greedy 并不逐位等价，
+   35B 上在 42–115 token 处开始分叉，且**同一配置两次运行的分叉点不同**（见
+   `docs/reports/MTP-V012.md`）⇒ 长输出下 MTP 目前**不是无损的**。
+   因此 `mtp` 改为 **`auto|on|off` 三态**：`auto`（默认）**不启用**，只打印一行日志；`on` 走
+   opt-in（接受其数值差异）；`off` 完全关闭。能力判定只看 `ir.mtp_block >= 0`（有没有 nextn 层）。
 
 | key | CLI | env | 类型 | 默认 | 说明 |
 |---|---|---|---|---|---|
-| `mtp` | `--mtp` | `ENGINE_MTP` | bool | `false` | 开启 MTP 投机解码；模型没有 nextn 层时自动无效（`[mtp]` 日志说明原因） |
+| `mtp` | `--mtp` / `--mtp=auto\|on\|off` | `ENGINE_MTP` | string | `auto` | 三态：`auto`（默认）=发现 nextn 层但不启用（verify 数值非等价，日志说明）；`on` = 启用投机解码（opt-in，长输出 token 可能偏离纯贪心）；`off` = 关闭。裸 `--mtp` 等价 `--mtp=on`（向后兼容）。 |
 | `mtp_k` | `--mtp-k <v>` | `ENGINE_MTP_K` | int [1,3] | `2` | 每轮链式 draft 的 token 数 |
 | `mtp_gpu` | `--no-mtp-gpu` | `ENGINE_NO_MTP_GPU` | bool | `true` | MTP 层的 256 个路由专家放显存（放不下自动退回 CPU，退回时每个 draft 步多一次 host 往返） |
 | `mtp_vram_margin_mb` | `--mtp-vram-margin <v>` | `ENGINE_MTP_VRAM_MARGIN_MB` | int | `256` | 把 MTP 专家放 GPU 前要求的空闲显存余量 |
