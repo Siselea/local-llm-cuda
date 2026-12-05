@@ -802,6 +802,10 @@ class DenseRunner {
   int expert_inter_ = 0;
   void* k_gather_ = nullptr;
   void* k_scatter_ = nullptr;
+  void* k_expert_trace_ = nullptr;      // optional routing histogram kernel
+  cuda::Buffer expert_trace_dev_;       // [n_layer][n_expert] ints (trace only)
+  bool expert_trace_dev_ready_ = false;
+  int expert_trace_dev_ne_ = 0;
 
   void* k_rms_ = nullptr;
   void* k_rms4_ = nullptr;             // vectorised rmsnorm (same output contract)
@@ -830,5 +834,10 @@ class DenseRunner {
   void* k_bias_ = nullptr;
   std::unique_ptr<cuda::Module> mod_;
 };
+
+// Expert routing trace (ENGINE_EXPERT_TRACE=<path>): returns true when enabled and
+// writes the JSON histogram on request; the atexit hook also dumps automatically.
+bool expert_trace_enabled();
+void expert_trace_dump();
 
 }  // namespace runner

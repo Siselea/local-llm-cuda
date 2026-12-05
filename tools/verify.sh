@@ -163,6 +163,17 @@ for m in "${MODELS[@]}"; do
   [ -e "$m" ] || { echo "skip (missing): $m"; continue; }
   "$PY" tools/diff_plan.py "$m" || fail=1
 done
+# Expert routing trace: tiny-fixture self-consistency (hist sums, on/off token parity).
+if [ -f build/fixtures/tiny_gguf_moe/model.gguf ] && [ -x ./build/engine.exe ]; then
+  echo
+  echo "== expert routing trace (tiny fixture) =="
+  if ! "$PY" tools/check_expert_trace.py build/fixtures/tiny_gguf_moe/model.gguf; then
+    fail=1
+  fi
+else
+  echo "skip expert routing trace check (missing tiny fixture or engine.exe)"
+fi
+
 # Planner parity matrix (budget plan + placement decision + suggested ctx, CPU-only):
 # needs the GGUF release models; skipped when MODEL_DIR is unset.
 if [ -n "${MODEL_DIR}" ]; then

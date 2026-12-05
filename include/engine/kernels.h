@@ -2354,6 +2354,15 @@ extern "C" __global__ void moe_down_scatter_dev(const unsigned char* const* __re
       atomicAdd(&xout[(long long)slot_tok[slot] * hidden + row0 + r], slot_w[slot] * v);
   }
 }
+// Optional expert-routing histogram (ENGINE_EXPERT_TRACE): one atomicAdd per routed
+// slot.  Only launched when the trace is enabled, so the default path never touches it.
+extern "C" __global__ void expert_trace_topk(const int* __restrict__ slot_exp, int n,
+                                             int* __restrict__ hist, int layer, int ne) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const int e = slot_exp[i];
+  if (e >= 0 && e < ne) atomicAdd(&hist[(long long)layer * ne + e], 1);
+}
 
 )cuda";
 
