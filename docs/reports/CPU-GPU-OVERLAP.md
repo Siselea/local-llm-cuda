@@ -54,7 +54,7 @@ GPU 专家 kernels（fused 或 per-expert，均为 GPU）→ tail add3
 ```bash
 # 35B decode，自然语言 prompt，ctx 4096，n=32（跳过 8 个 warm-up token）
 python tools/overlap_probe.py \
-  --model "D:/p0/models/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-Q4_K_M.gguf" \
+  --model "${MODEL_DIR}/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-Q4_K_M.gguf" \
   --ids "760,6511,314,9338,369,11751,11,264" --n 32 --ctx 4096 --skip 8
 # 结果：build/overlap/probe.log + summary.json
 ```
