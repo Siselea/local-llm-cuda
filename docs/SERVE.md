@@ -92,7 +92,10 @@ BASE=http://127.0.0.1:7030
 curl -s $BASE/health
 # {"status": "ok", "model": "...", "n_ctx": 4096, "slots_idle": 1, "slots_processing": 0}
 curl -s $BASE/v1/models
-curl -s $BASE/props            # 模型路径/arch/量化混合/ctx/tokenizer/chat template/端口
+curl -s $BASE/props            # 模型路径/arch/量化混合/ctx/tokenizer/chat template/端口/MTP 状态
+# /props.mtp = {mode, available, enabled, k, drafted, accepted, acceptance}：
+#   mode=auto 时 enabled=false（verify 数值非逐 token 等价，见 docs/reports/MTP-V012.md）；
+#   enable 需显式 --mtp=on，且仅对非缓存命中、无采样（greedy）请求生效。
 
 # --- 非流式对话（OpenAI 兼容） ---
 curl -s $BASE/v1/chat/completions -H "Content-Type: application/json" -d '{

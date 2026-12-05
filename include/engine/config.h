@@ -131,6 +131,25 @@ inline const std::string* kernel_override(const std::string& shape) {
   return Config::get().find_kernel_override(shape);
 }
 
+// ---- MTP tri-state ---------------------------------------------------------
+// `mtp` = auto|on|off:
+//   off  : never load / use the MTP (nextn) draft block (plain greedy path, default
+//          token-identical behaviour).
+//   on   : load and use it for greedy generation (opt-in; see the numerics warning in
+//          docs/reports/MTP-V012.md: the verify batch is not yet token-identical to the
+//          plain greedy decode for long outputs).
+//   auto : reserved for "enable where it is proven safe".  It is currently equivalent to
+//          off (with an explanatory log line) because the lossless contract is not met.
+// 1/on/true/yes and 0/off/false/no are accepted for backward compatibility with the old
+// boolean flag.
+enum class MtpMode { Off, Auto, On };
+MtpMode mtp_mode();
+// `deterministic` = auto|on|off: auto/on fix the float atomicAdd reductions of the decode
+// path (bit-reproducible greedy output); off restores the fastest kernels.
+bool deterministic_mode();
+const char* mtp_mode_name(MtpMode m);
+inline bool mtp_on() { return mtp_mode() == MtpMode::On; }
+
 // ---- Windows scheduling (real-desktop priority control) -------------------
 // Apply the configured process priority class (`win_priority`: 0 = normal,
 // 1 = HIGH_PRIORITY_CLASS, 2 = ABOVE_NORMAL_PRIORITY_CLASS) to the current

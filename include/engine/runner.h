@@ -150,7 +150,7 @@ class DenseRunner {
   // Returns false when MTP is unavailable or the context is nearly exhausted;
   // the caller then falls back to the plain single-token loop.
   bool spec_begin(const std::vector<int>& prompt_ids, int first_token, int last_row);
-  bool spec_round(int k, std::vector<int>* emit);
+  bool spec_round(int k, std::vector<int>* emit, SpecStats* st = nullptr);
   void spec_end() { spec_active_ = false; }
   int spec_pending() const { return spec_pending_; }
 
@@ -781,6 +781,11 @@ class DenseRunner {
   void* k_moegateupdev_ = nullptr;
   void* k_modeowndev_ = nullptr;
   void* k_modeown_ = nullptr;
+  void* k_modeowndev_det_ = nullptr;
+  void* k_modeown_det_ = nullptr;
+  // deterministic decode reductions (config deterministic = auto|on|off): fixed-order
+  // MoE down-scatter + split-K GEMV fallbacks instead of float atomicAdd reductions.
+  bool deterministic_ = true;
   void* k_gemvf32_ = nullptr;
   int n_tokens_cur_ = 1;   // tokens in the current forward (f32 GEMV dispatch)
   int dbg_matvec_ = 0;

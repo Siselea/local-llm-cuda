@@ -231,8 +231,12 @@ struct ServerState {
   int no_limit_tokens = 1024;   // reply cap for max_tokens <= 0 (webui sends -1)
   int think_budget = 512;       // force </think> after N thinking tokens (0 = off)
   int repeat_guard = 2;         // loop guard level: 0 off, 1 sentences, 2 +chars/phrases
-  bool mtp_enabled = false;     // --mtp and the loaded model has a usable MTP block
+  bool mtp_enabled = false;     // --mtp on and the loaded model has a usable MTP block
   int mtp_k = 2;                // drafts per speculative round
+  // Cumulative MTP acceptance accounting for /props (speculative greedy requests).
+  uint64_t mtp_drafted = 0;
+  uint64_t mtp_accepted = 0;
+  uint64_t mtp_rounds = 0;
   std::atomic<bool> busy{false};
 };
 
@@ -699,12 +703,16 @@ GenOutcome generate(ServerState& st, const std::string& prompt, const std::strin
     int cur;
     if (spec_active) {
       if (spec_emit.empty()) {
-        if (!model.spec_round(st.mtp_k, &spec_emit)) {
+        runner::DenseRunner::SpecStats round_stats;
+        if (!model.spec_round(st.mtp_k, &spec_emit, &round_stats)) {
           // context nearly exhausted: stop cleanly at the current position
           spec_active = false;
           out.finish_reason = "length";
           break;
         }
+        st.mtp_drafted += static_cast<uint64_t>(round_stats.drafted);
+        st.mtp_accepted += static_cast<uint64_t>(round_stats.accepted);
+        ++st.mtp_rounds;
       }
       cur = spec_emit.front();
       spec_emit.erase(spec_emit.begin());
@@ -1214,12 +1222,20 @@ void handle_props(const ServerState& st, http::Conn& conn) {
   w.integer(st.repeat_guard);
   w.key("mtp");
   w.begin_obj();
+  w.key("mode");
+  w.str(engine::config::mtp_mode_name(engine::config::mtp_mode()));
   w.key("available");
   w.boolean(st.model->mtp_available());
   w.key("enabled");
   w.boolean(st.mtp_enabled);
   w.key("k");
   w.integer(st.mtp_k);
+  w.key("drafted");
+  w.uinteger(st.mtp_drafted);
+  w.key("accepted");
+  w.uinteger(st.mtp_accepted);
+  w.key("acceptance");
+  w.number(st.mtp_drafted ? static_cast<double>(st.mtp_accepted) / st.mtp_drafted : 0.0);
   w.end_obj();
   w.key("default_generation_settings");
   w.begin_obj();
@@ -2493,7 +2509,8 @@ int run(Options& opts) {
                 st.model->prefill_stream_min_tokens(),
                 planned >= 0 ? planned : st.model->prefill_chunk());
   }
-  st.mtp_enabled = engine::config::get_bool("mtp") && st.model->mtp_available();
+  const engine::config::MtpMode mtp_mode = engine::config::mtp_mode();
+  st.mtp_enabled = mtp_mode == engine::config::MtpMode::On && st.model->mtp_available();
   // MTP is not bit-exact: its verify step runs a (k+1)-row batch forward whose numeric
   // path differs from single-token greedy decode (measured: identical for the first 147
   // tokens on Qwen3.6-35B-A3B, then arg-max diverges; docs/MTP-NUMERICS.md).
@@ -2513,10 +2530,14 @@ int run(Options& opts) {
                  "decoding disabled (use --prefix-cache=0 to keep MTP)\n");
     st.mtp_enabled = false;
   }
-  if (engine::config::get_bool("mtp"))
+  if (mtp_mode != engine::config::MtpMode::Off)
     std::printf("[serve] mtp        : %s (k=%d)\n",
-                st.mtp_enabled ? "speculative decoding ON for greedy requests"
-                               : "requested but not available on this model",
+                st.mtp_enabled
+                    ? "on: speculative decoding for greedy requests"
+                    : (mtp_mode == engine::config::MtpMode::Auto
+                           ? "auto disabled: verify path is not token-equivalent yet "
+                             "(use --mtp on); measured zh +24.6%% / en +7.0%% / repeat +5.0%%"
+                           : "requested but not available on this model"),
                 st.mtp_k);
   std::printf("[serve] prefix-cache: %s (state snapshot: %s, %.1f MiB/slot, prefill chunk %d, "
               "cache align %s, no-limit cap %d tok)\n",

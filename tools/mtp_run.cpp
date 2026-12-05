@@ -95,7 +95,7 @@ int main(int argc, char** argv) {
     std::vector<int> ids = parse_ids(ids_opt);
     int ctx = static_cast<int>(ids.size()) + n_opt + 64;
     if (cfg.was_set("ctx")) ctx = static_cast<int>(cfg.get_int("ctx"));
-    if (mode != "plain" && !cfg.get_bool("mtp"))
+    if (mode != "plain" && engine::config::mtp_mode() == engine::config::MtpMode::Off)
       std::fprintf(stderr, "note: --mode %s needs --mtp (enabling it)\n", mode.c_str());
     runner::DenseRunner r(model, ctx, detect_container(model));
     const int vocab = r.vocab();
