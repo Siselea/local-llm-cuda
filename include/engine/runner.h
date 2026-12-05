@@ -740,7 +740,8 @@ class DenseRunner {
   void* k_attntiledpre_ = nullptr;   // prefill: several query rows per block
   void* k_attntiledgqa_ = nullptr;   // decode: one block per KV head, rep query heads share K/V
   void* k_attntiledpregqa_ = nullptr;  // prefill: GQA group shares one K/V stream
-  void* k_attntiledpregqa2x4_ = nullptr;  // prefill rep==8: two 4-head warps share one K/V stream      // tiled online-softmax attention over f32/quant KV
+  void* k_attntiledpregqa2x4_ = nullptr;  // prefill rep==8: two 4-head warps share one K/V stream
+  void* k_attntiledpregqa2x4q_ = nullptr; // same, quantized KV (q8_0/q4_0) prefill      // tiled online-softmax attention over f32/quant KV
   void* k_attncombine_ = nullptr;    // split-K merge for attntiled_
   void* k_silu_ = nullptr;
   void* k_gelumul_ = nullptr;

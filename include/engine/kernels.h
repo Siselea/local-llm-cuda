@@ -4349,6 +4349,136 @@ extern "C" __global__ void attn_tiled_pre_gqa2x4(const float* __restrict__ q,
 
 
 
+
+// Quantized-KV variant of attn_tiled_pre_gqa2x4 (kv_type 1 = Q8_0, 2 = Q4_0).
+// Reuses kv_get()/kv_block_bytes()/kv_row_bytes() from kKvQuantCommon -- the same
+// element->block mapping kv_write_q stores with and the decode kernels use (see
+// KERNEL-AUDIT-V019 #1), so quantized prefill cannot re-introduce a mapping bug.
+// At M=4096/D=256/n_kv=2 the K/V traffic drops from 34.4 GB (f32) to 9.1 GB (q8_0)
+// or 4.8 GB (q4_0), i.e. below the f32 HBM floor.
+inline const char* kAttnTiledPreGqa2x4Q = R"cuda(
+// Hardware f16->f32 conversion.  half_to_float() from the shared device source is a
+// software decoder with a subnormal renormalisation loop; a quantised KV scale
+// (amax/127) is frequently a half *subnormal*, which made that loop the hot path.
+__device__ __forceinline__ float kvq_h2f(unsigned short h) {
+  float f;
+  asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+  return f;
+}
+
+extern "C" __global__ void attn_tiled_pre_gqa2x4_q(const float* __restrict__ q,
+                                                   const unsigned char* __restrict__ Kq,
+                                                   const unsigned char* __restrict__ Vq,
+                                                   float* __restrict__ out,
+                                                   const int* __restrict__ pstart,
+                                                   int n_tokens, int n_head, int n_kv, int D,
+                                                   int max_seq, int rep, int kv_type) {
+  const int hkv = blockIdx.y;
+  const int w = threadIdx.x >> 5;
+  const int rpb = blockDim.x >> 6;
+  const int i = blockIdx.x * rpb + (w >> 1);
+  const int head_base = (w & 1) * 4;
+  if (i >= n_tokens) return;
+  const int lane = threadIdx.x & 31;
+  const int qpos = *pstart + i;
+  const float scale = rsqrtf((float)D);
+  const int e0 = lane * 8;
+  const long long row0 = (long long)hkv * max_seq;
+  const int rowb = kv_row_bytes(kv_type, D);
+  constexpr int R = 4;
+  float qr[R][8];
+  float acc[R][8];
+  float m[R], s[R];
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    const float* qh = q + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float4 q0 = *reinterpret_cast<const float4*>(qh);
+    const float4 q1 = *reinterpret_cast<const float4*>(qh + 4);
+    qr[r][0] = q0.x; qr[r][1] = q0.y; qr[r][2] = q0.z; qr[r][3] = q0.w;
+    qr[r][4] = q1.x; qr[r][5] = q1.y; qr[r][6] = q1.z; qr[r][7] = q1.w;
+    m[r] = -1e30f;
+    s[r] = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) acc[r][e] = 0.f;
+  }
+  // Dispatch guarantees D == 256: e0 = lane*8, so every lane's 8 dims lie inside one
+  // 32-value quant block (block = e0>>5, offset = e0&31).  Load the block header and
+  // scale once per key row instead of per element: the generic kv_get() form (16 calls
+  // per key per warp) measured 412 ms vs 104 ms for f32 -- ALU/bit-manipulation bound,
+  // not traffic bound.
+  const int qblk = e0 >> 5;
+  const int qoff = e0 & 31;
+  const int qcb = kv_block_bytes(kv_type);
+  for (int j = 0; j <= qpos; ++j) {
+    const unsigned char* kp = Kq + (row0 + j) * rowb + qblk * qcb;
+    const unsigned char* vp = Vq + (row0 + j) * rowb + qblk * qcb;
+    const float dqk = kvq_h2f(*(const unsigned short*)kp);
+    const float dqv = kvq_h2f(*(const unsigned short*)vp);
+    float kv[8], vv[8];
+    if (kv_type == 1) {
+      const signed char* ks = (const signed char*)(kp + 2) + qoff;
+      const signed char* vs = (const signed char*)(vp + 2) + qoff;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        // The K scale must be applied per lane BEFORE the warp reduction: each lane's
+        // dims live in its own 32-value block with its own scale (only V can be
+        // factored, because there each lane accumulates only its own dims).
+        kv[e] = dqk * (float)ks[e];
+        vv[e] = (float)vs[e];
+      }
+    } else {
+      const unsigned char* kb = kp + 2;
+      const unsigned char* vb = vp + 2;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int idx = qoff + e;
+        const unsigned char b1 = kb[idx & 15];
+        const int q1 = (idx < 16) ? (int)(b1 & 0xF) : (int)(b1 >> 4);
+        kv[e] = dqk * (float)(q1 - 8);
+        const unsigned char b2 = vb[idx & 15];
+        const int q2 = (idx < 16) ? (int)(b2 & 0xF) : (int)(b2 >> 4);
+        vv[e] = (float)(q2 - 8);
+      }
+    }
+    float dots[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+      dots[r] = qr[r][0] * kv[0] + qr[r][1] * kv[1] + qr[r][2] * kv[2] +
+                qr[r][3] * kv[3] + qr[r][4] * kv[4] + qr[r][5] * kv[5] +
+                qr[r][6] * kv[6] + qr[r][7] * kv[7];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+      for (int r = 0; r < R; ++r) dots[r] += __shfl_xor_sync(0xffffffffu, dots[r], off);
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+      const float dot = dots[r] * scale;
+      if (dot > m[r]) {
+        const float corr = expf(m[r] - dot);
+        s[r] *= corr;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[r][e] *= corr;
+        m[r] = dot;
+      }
+      const float p = expf(dot - m[r]);
+      s[r] += p;
+      const float pv = p * dqv;   // uniform V scale: one mul, not 8
+#pragma unroll
+      for (int e = 0; e < 8; ++e) acc[r][e] += pv * vv[e];
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+    float* op = out + ((long long)i * n_head + hkv * rep + head_base + r) * D + e0;
+    const float inv = s[r] > 0.f ? 1.f / s[r] : 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) op[e] = acc[r][e] * inv;
+  }
+}
+)cuda";
+
+
 // ---------------------------------------------------------------------------
 // Generic architecture blocks (metadata/tensor driven; used by the extended
 // per-layer dense path, harmless for every other model):
