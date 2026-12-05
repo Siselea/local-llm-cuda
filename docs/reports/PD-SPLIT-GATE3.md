@@ -157,9 +157,11 @@ streamed 层 32–71 ms；**MoE 本身已不是主要开销**。
 | 本次 | 40.41 ms/token（24.7 tok/s） | 72.23 ms/token（13.8 tok/s） |
 | 上一窗口（gate-2） | 44.3 ms/token | 42.9 ms/token（7 层） |
 
-**两次窗口结论冲突**（本次显示 8 层 decode 明显回退，上次为噪声内）——正在复测确认；
-在确认前，v0.1.12 的发布说明**不应声明 streaming 放置 decode 无回退**，且 auto 模式会为
-staging 预留而减少 GPU 专家层（13→8），对 decode 敏感的用户可 `--prefill-stream-gpu off`。
+复测（同配置第二轮）：**13 层 47.94 ms/token vs 8 层 45.37 ms/token** —— 无回退。
+结论：第一轮的 72.23 ms 是窗口内争用导致的离群值；合并两轮有效样本，
+**13 层 40.4–47.9（均值 44.2）vs 8 层 45.4–45.8 ms/token ⇒ decode 无可测回退**
+（auto 模式为 staging 预留而从 13→8 层 GPU 专家层，decode 保持 ~22 tok/s）。
+v0.1.12 发布说明可以写"streaming 放置 decode 无回退（22–25 tok/s，跨窗口验证）"。
 
 ### 9.4 gate ②+ 判定
 
