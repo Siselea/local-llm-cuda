@@ -179,9 +179,19 @@ GPU 融合 decode 内核。代码审计定位到 **两处 float atomicAdd 归约
   （`11751 11 264 3177 34756 ...`）。
 - 说明：`off`（旧 atomic 路径）本轮 3 次也稳定 —— 随机性只在 near-tie 时才翻转，3 次样本不足以
   必然复现；修复的价值是**移除机制本身**（代码级根因见 §4），而不是"这一轮恰好观测到差异"。
-- **性能对比不可信**：窗口内另有 Edge×3/SystemSettings 占用（lead 的污染教训），测得 plain auto
-  6.82 tok/s vs off 13.23 tok/s（差异明显是背景负载噪声，与内核改动量级不符）；**≤5% 回退判据待
-  干净窗口补测**（`ENGINE_DETERMINISTIC=off` 对比同一 binary 即可）。
+### 8.2b 性能判据（干净窗口复测，✅ 通过）
+
+同一 binary、同一 prompt（英文自然语言）、同一 flags（`--cpu-int8 1 --win-affinity 2
+--dev-route --layer-graph-auto`），serve greedy 每次 120 token，各配置 3 次（首 token 后稳态）：
+
+| 配置 | 3 次 decode | 中位数 |
+|---|---:|---:|
+| `--deterministic=off`（旧 atomic 内核） | 23.7 / 24.5 / 24.5 tok/s | **24.5 tok/s（40.8 ms/token）** |
+| `--deterministic=auto`（固定顺序归约） | 23.5 / 23.9 / 24.2 tok/s | **23.9 tok/s（41.8 ms/token）** |
+
+⇒ **回退 2.4%（≤5% 判据通过）**，建议默认保持 `auto`。
+背景占用（如实记录）：Edge×3（msedge.exe）、Motrix、explorer/TextInputHost/SearchHost 等桌面
+进程；无引擎/bench 进程。
 - `gen_regression` / `verify.sh` 全量套件未在本窗口跑（时间/环境），由 lead 最终 gate 或下次干净
   窗口执行；deterministic 默认只改变浮点归约顺序，token 层面应与旧版一致（tiny fixture 上
   `--deterministic=off` 与 auto 生成 token 相同），但 near-tie case 仍需 gen_regression 确认。
@@ -191,3 +201,17 @@ GPU 融合 decode 内核。代码审计定位到 **两处 float atomicAdd 归约
 - 性能代价与全量回归待干净窗口补测；若干净窗口显示 >5% 回退，按 lead 方案改默认 `auto` 策略/优化。
 - **MTP 仍不默认化**：本次修复只消除随机性；batch-verify 与 serial decode 的确定性数值差仍存在
   （MTP-V012 §4），gate 1（逐 token 与 plain 一致）不会因此通过。
+
+## 9. 最终 gate 结果与默认值结论（2026-12-05）
+
+| 项 | 结果 |
+|---|---|
+| **性能判据**（35B ctx4096，n=120，serve greedy，各 3 次中位数） | `off` 24.5 tok/s（40.8 ms/token） vs `auto` 23.9 tok/s（41.8 ms/token）⇒ **回退 2.4%（≤5% ✓）** |
+| **`tools/verify.sh`**（含 determinism gate + 全部单测 + planner parity） | **ALL GREEN**（VERIFY_EXIT=0；determinism gate：跨进程 token 相同 + batch-forward bits 相同） |
+| **`tools/gen_regression.sh`** | **10 passed, 0 failed（GREEN）** |
+| 背景占用（如实记录） | Edge×3 + Motrix + explorer/TextInputHost/SearchHost 等桌面进程；无引擎/bench 进程 |
+
+**结论：默认 `deterministic = auto`（= on）保持**。2.4% 的 decode 代价换逐 token 可复现的
+greedy 输出，在 gate 的 5% 预算内；`--deterministic=off` 保留给极限性能场景。
+MTP 仍不默认化（本次只消除随机性，batch-verify 与 serial decode 的确定性数值差仍在，
+MTP-V012 §4）。
