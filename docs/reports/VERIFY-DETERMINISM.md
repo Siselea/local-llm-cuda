@@ -79,7 +79,45 @@ ENGINE_MTP=1 ./build/mtp_bench.exe --model <35B.gguf> --ctx 4096 --n 200 \
   数值非等价，MTP-V012 的 gate 1 结论从"非确定"更正为"确定但不等价"（仍不能默认化）。
 - `repeat_stable=NO` ⇒ 非确定性成立，再按 §4 顺序定位。
 
-## 4. 定点排查计划（若 35B 上重复性失败）
+## 4. 根因（代码定位，2026-12-05）：**浮点 atomicAdd 归约**，位于共享 decode 路径
+
+tiny fixture 为确定性、而 35B 上出现不可重复的 token 差异 ⇒ 差异应来自 tiny 不经过的
+GPU 融合 decode 内核。代码审计定位到 **两处 float atomicAdd 归约**，都位于**生产 decode 路径**
+（mtp=off 也会走）：
+
+1. **MoE down-scatter（每个 decode token 的专家输出合并）**
+   - `moe_down_scatter`（`include/engine/kernels.h:2245–2253`，`atomicAdd(&xout[idx[slot]*hidden+row] ...)`）
+     与 `moe_down_scatter_dev`（`kernels.h:2347–2356`，`atomicAdd(&xout[slot_tok[slot]*hidden+row] ...)`）；
+   - 启动处 `src/runner.cpp:4125` / `4253`：`grid.y = slot chunk`，**同一 token 的 top-k 个 slot
+     由不同 block 累加**；GPU 不保证 blockIdx.y 的执行顺序 ⇒ float 加法顺序随调度变化 ⇒
+     **每个 MoE decode token 的专家输出 last-bit 不可复现**（near-tie 时 argmax 翻转）。
+   - tiny fixture 只有 4 个专家（走 host router 路径，无 fused atomic kernel）⇒ 完全确定，符合。
+2. **split-K GEMV**（`gemv_q5k_x4_sk`/`gemv_q6k_x4_sk`/`gemv_q8_0_sk`，`kernels.h:2503+`）：
+   K 维拆成 `split` 份并行，再用 `atomicAdd` 合并 partial（`runner.cpp:5144–5148` 先 zerofill 再
+   launch）⇒ 同样随 block 调度顺序不可复现。该路径由 `choose_gemv()` 在部分形状上选中。
+
+**MTP verify batch 本身是确定的**：`verify_rows_forward` = 多行 batch forward（量化 GEMM，
+无 atomics）+ host 全 logits argmax；SSM 快照/回滚是 current-stream 上的 D2D 拷贝（同流有序）。
+因此：
+- 之前观测到的 "MTP 与 plain 分叉点不同" = **plain decode 自身不可复现**（atomic 归约）
+  + batch verify 与单 token decode 的确定性数值差（MTP-NUMERICS 已记录）二者叠加；
+- 这是**共享 kernel 的可复现性 bug**，影响面 ≥ MTP：所有 greedy decode 输出（mtp=off 生产路径）
+  在 near-tie 时可能逐 token 不可复现。
+
+### 修复方案（待批准，约 1–2h + 一次 35B 窗口验证）
+
+1. **确定性 down-scatter**：把 `grid.y=slot` 改成 `grid.y=token`，block 内按固定 slot 顺序累加
+   （warp 计算每 slot 的 down 行点积，寄存器累加，最后一次写出）；两内核（host/dev 路由）都要改，
+   工作量/并行度不变（块数 ×8、每块多 8 个串行 slot），需实测 decode 变化（预计 <5%）。
+2. **确定性 split-K**：改为 `partial[split][n_out]` 写 scratch + 固定顺序 reduce kernel，或在
+   `deterministic` 模式下禁用 split-K（后者零风险、少量性能损失）。
+3. 新增 `deterministic = auto|on|off`（默认 auto = 开启上述两项；显式 off 回到当前最快路径），
+   并在 CONFIG.md 说明"确定性 vs 极限性能"取舍。
+4. 验证：同一 prompt 同进程 20 次 + 跨进程同 flags 重复，要求逐 token 相同；再复测 decode 性能；
+   MTP gate 1 仍不会自动通过（batch verify 与 serial decode 数值仍不同 ⇒ 需 serial verify 才无损），
+   但 MTP 的"随机性"指控可以撤销。
+
+## 5. 原计划的定点排查（保留作为修复后的回归清单）
 
 按可能性顺序（代码审计已完成的部分标注结论）：
 
@@ -95,14 +133,14 @@ ENGINE_MTP=1 ./build/mtp_bench.exe --model <35B.gguf> --ctx 4096 --n 200 \
    有显式同步。暂未发现跨流无序。
 4. **NaN/Inf 传播**：可在窗口内 dump verify 每行 logits 的 max/argmax 对比（工具可加）。
 
-## 5. 影响面
+## 6. 影响面
 
 - 若最终结论 = "无随机性，只是 batch verify 舍入不同" ⇒ 影响面仅 **MTP opt-in 路径**；
   生产默认路径（`mtp=auto` 不启用）不受影响；不阻塞 v0.1.13。
 - 若同 flags 重复性失败 ⇒ 需检查 top-k/pipeline 共享 kernel，可能影响所有 greedy 输出的可复现性，
   升级为正确性 bug 单独修。
 
-## 6. 需要
+## 7. 需要
 
 - 35B 窗口一次（约 6–8 分钟，1 次装载 + 重复 spec），GPU 现在分给 edge-kernels 的热专家 A/B；
   请在其结束后给我窗口跑 §3 脚本，随后补最终结论与本报告更新。
