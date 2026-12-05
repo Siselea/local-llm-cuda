@@ -25,7 +25,7 @@ PlacementPlan compute(const ir::Model& m, int ctx, int kv_type, uint64_t vram_to
   PlacementPlan p;
   p.ctx = ctx;
   p.kv_type = kv_type;
-  p.kv_name = kv_type == 1 ? "q8_0" : (kv_type == 2 ? "q4_0" : "f32");
+  p.kv_name = kv_type == 1 ? "q8_0" : (kv_type == 2 ? "q4_0" : (kv_type == 3 ? "f16" : "f32"));
   p.vram_total = vram_total;
   p.vram_reserve = vram_reserve;
   p.workspace_bytes = workspace;
@@ -234,7 +234,9 @@ uint64_t kv_bytes_per_token(const ir::Model& m, int kv_type) {
   const uint64_t klen = static_cast<uint64_t>(m.attn.key_length);
   const uint64_t vlen = static_cast<uint64_t>(m.attn.value_length ? m.attn.value_length : m.attn.key_length);
   if (kv_type == 0) return static_cast<uint64_t>(n) * nkv * (klen + vlen) * 4ull;
-  const uint64_t bb = kv_type == 1 ? 34ull : 18ull;
+  // f16: no block header; 32 values * 2 B = 64 B per 32-value block (same row formula
+  // as the runner's kv_layer_bytes with kv_bb_of(3) = 64).
+  const uint64_t bb = kv_type == 1 ? 34ull : (kv_type == 2 ? 18ull : 64ull);
   return static_cast<uint64_t>(n) * nkv *
          (static_cast<uint64_t>(nb32(static_cast<int>(klen))) +
           static_cast<uint64_t>(nb32(static_cast<int>(vlen)))) *
@@ -265,7 +267,7 @@ CtxFit estimate_ctx(const ir::Model& m, int kv_type, uint64_t free_vram,
                     uint64_t vram_reserve, int row_cap) {
   CtxFit f;
   f.kv_type = kv_type;
-  f.kv_name = kv_type == 1 ? "q8_0" : (kv_type == 2 ? "q4_0" : "f32");
+  f.kv_name = kv_type == 1 ? "q8_0" : (kv_type == 2 ? "q4_0" : (kv_type == 3 ? "f16" : "f32"));
   if (m.attn.variant == "mla" && kv_type != 0) {
     f.kv_type = 0;
     f.kv_name = "f32";

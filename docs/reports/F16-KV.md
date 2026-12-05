@@ -136,13 +136,61 @@ half2-dot 变体 `attn_tiled_pre_gqa2x4_h2`：Q/K 保持 packed f16x2，8 维点
 `rel_l2 = 1.8e-4`（不变），vs 通用 f16 `6–9e-8`，GREEN 12 checks。
 最佳 rpb：f16 变体 **rpb=1/2**（block 64/128 线程，更多 block/SM）明显好于 rpb=4/8。
 
-### 4.4 预期与结论
-- 按中 shape 的 1.35–1.40× 外推，35B shape f32 52.7 ms ⇒ f16 **~38 ms（35–42 区间）**，
-  `--big` 复测等 lead 窗口（15 万 MB 级）。
-- **2× 在 SIMT 框架内不可达**：每个 key iteration 的 ALU（4 行 × 8 维 dot + acc = 64 FMA
-  + softmax + 5 步 warp 归约 ×4 行）本身占主导，f16 只省了 load 字节和部分 cvt。真正的
-  2× 需要 **tensor-core flash-attention**（`mma.sync` f16 QK^T + PV，shared-memory 分块），
-  属于 v2 候选；本版本 f16 KV 的价值仍是 **ctx×2 + decode KV 带宽**，prefill attention
-  附带 **~1.35–1.40×** 收益（52.7 → ~38 ms，仍显著但非翻倍）。
-- `--big` 复测命令（含 f32/f16/f16-half2 三者与 ≤65 ms 门）：
-  `./build/test_prefill_attn_gqa_f16.exe --big`。
+### 4.4 35B 大 shape 实测（lead 在 main 上 `--big`，2026-12-05）——中 shape 的 1.40× **没有迁移**
+```
+M=4096, max_seq=4096, D=256, 16/2 heads
+f32 2x4          = 54.12 ms
+f16 2x4          = 48.60 ms  (1.11x)
+f16 2x4 half2-dot= 48.56 ms  (1.11x)   <- 与普通 f16 无差别
+13 checks GREEN
+```
+**修正前面的外推结论（我之前按 M=2048 的 1.35–1.40× 外推写成了 ~38 ms，是错的）**：
+大 shape 上 half2 与普通 f16 只差 0.04 ms，中 shape 的 1.40× 不迁移。合理推测：M=4096 时
+每个 block 的 key 循环更长、K/V 行经 L2 复用更充分，瓶颈从"dot 指令"转到 softmax/归约/
+写回等非 dot 部分；half2 只优化了 dot，故无差。
+
+### 4.5 最终结论（f16 KV 的价值定位）
+- **f16 KV 对 35B prefill attention 的真实收益 ≈ 1.11×**（54.12 → 48.60 ms；half2 无额外
+  收益，代码上保留但**不接入 dispatch**，用普通 f16 版即可，少一条路径）。
+- gate ≤65 ms 达标 ✓；但 **2× 在 SIMT 框架内不可达**：每个 key iteration 的 ALU（4 行×
+  8 维 dot + acc = 64 FMA + softmax + 5 步 warp 归约）占主导，f16 只省 load 字节和部分
+  cvt。真正的 2× 需要 **tensor-core flash-attention（`mma.sync` f16 QK^T + PV +
+  shared-memory 分块）**，列为 v2 候选（本轮不做）。
+- **f16 KV 的主价值 = ctx×2（显存减半）+ decode KV 带宽减半**；prefill attention 只是
+  附带小收益（1.11×）。
+
+---
+
+## 5. P3：runner 侧接入（kv_type=3 全链路，已完成，2026-12-05）
+
+### 5.1 改动
+| 文件 | 内容 |
+|---|---|
+| `include/engine/runner.h` | 注册 `kv_write_f16` / `attn_tiled_pre_gqa2x4_h` 句柄 |
+| `src/runner.cpp` | `kv_bb_of(3)=64`（现有 `kv_layer_bytes`/alloc 公式自动得 f32 的一半）；`kv_write_layer` type3 → `kv_write_f16`；prefill dispatch：`kv_type==3 && D==256 && gqa_rep==8` → `attn_tiled_pre_gqa2x4_h`（普通 f16 版，不用 half2）；decode 走 P1 已有的 `attn_tiled`/`attn_tiled_gqa` f16 分支；**形状不支持 ⇒ WARN + 回退 f32**（`kv-type f16 unsupported for head_dim=N (v1 supports D%32==0 && D<=256); using f32`）；**streaming prefill + f16 ⇒ WARN + 回退 f32**（v1 不叠加两条新路径）；ctx_budget 的 kv_type 列表/名称加 f16 |
+| `src/config.cpp` | `kv_type` 帮助文本加 f16 |
+| `src/main.cpp` | `--kv-type f16` 解析、`engine info.kv_per_token.f16`、plan CLI 接受 f16 |
+| `src/planner.cpp` / `pyref/placement.py` / `pyref/cli.py` | `kv_bytes_per_token(3)` = 每 32 值 64 B（f16 无块头）；kv_name；CLI 接受 f16 |
+| `tools/planner_parity.py` | `--full` 矩阵加入 f16 |
+| `docs/CONFIG.md` | kv_type 行补 f16（9B 每 token：f32 64 KiB / f16 32 KiB / q8_0 17 KiB / q4_0 9 KiB）|
+
+### 5.2 已实测（CPU/小 shape，GPU 窗口外）
+- **planner parity `--full`：PASS 256/256**（6 模型中 4 个可用 × ctx{2048,8192,32768,131072}
+  × vram{4,8,12,24} × kv{f32,q8_0,q4_0,f16}），C++/pyref 22 字段全一致。
+- **ctx 翻倍（9B）**：`engine plan` f32 = 65,536 B/token → f16 = 32,768 B/token（**精确一半**）；
+  suggested max_ctx **69,361 → 138,723（2.00×）**；ctx 8192 的 KV cache **512 → 256 MiB**。
+- **35B**：f32 40,960 B/token → f16 20,480 B/token（half）；suggested ctx 206,075 → 262,144
+  （受模型训练 ctx 上限 262,144 截断，KV 占用 7.86 → 5.00 GiB）。
+- **WARN+回退**：tiny fixture（head_dim=16）`ENGINE_KV_TYPE=f16` 打印
+  `[kv] kv-type f16 unsupported for head_dim=16 (v1 supports D%32==0 && D<=256); using f32`，
+  之后 `[ctx] ... kv_type=f32`，`test_model` 仍 PASS。
+- `test_kv_f16` GREEN(148 checks)；`test_decode` PASS；`test_kernel_bounds` GREEN(0 failures)。
+- **9B/35B 端到端 `engine run --kv-type f16`（token/速度/decode A/B）等 GPU 窗口**，命令与
+  验收口径已准备好（见下）。
+
+### 5.3 待窗口验收
+1. 9B：`engine run <9B> --kv-type f16 -p <prompt> --ctx 9100` vs f32：记录 logits rel_l2、
+   greedy token 翻转比例、decode tok/s（方向：f16 应不慢于 f32；否则如实记录"f16 主要价值
+   是 ctx×2"），prefill attention 35B 复测 48.6 ms。
+2. 35B：`engine run <35B> --kv-type f16 --ctx 4096` 能跑、输出 token 合理。
+3. 五套 gate 在 main 上跑 `verify.sh`（含 f16 相关测试）。

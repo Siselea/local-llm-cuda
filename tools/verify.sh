@@ -171,6 +171,18 @@ else
   echo "skip planner parity (MODEL_DIR unset)"
 fi
 
+# f16 KV (kv_type=3): planner accounting must be exactly half of f32 and the derived
+# ctx limit must roughly double (9B model; metadata only, no weights loaded).
+if [ -n "${MODEL_DIR}" ] && [ -f "${QW}" ] && [ -x ./build/engine.exe ]; then
+  echo
+  echo "== f16 KV planner accounting (9B) =="
+  if ! "$PY" tools/check_f16_kv_plan.py "${QW}"; then
+    fail=1
+  fi
+else
+  echo "skip f16 KV planner accounting (needs MODEL_DIR + 9B model)"
+fi
+
 echo
 if [ "$fail" -eq 0 ]; then
   echo "ALL GREEN"

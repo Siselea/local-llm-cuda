@@ -152,7 +152,8 @@ const OptionDef kDefs[] = {
     {"kv_type", "ENGINE_KV_TYPE", "kv-type", true, false, Type::String, "f32",
      0, 0,
      "KV cache precision: f32 (default, historical layout) | q8_0 (34 B / 32 values) | "
-     "q4_0 (18 B / 32 values).  Quantized caches use the tiled online-softmax attention "
+     "q4_0 (18 B / 32 values) | f16 (32 B / 32 values; halves the KV VRAM, prefill "
+     "attention +~1.1x).  Quantized/f16 caches use the tiled online-softmax attention "
      "kernel; MLA models keep f32 (no quantized MLA kernels)"},
     {"kv_offload", "ENGINE_KV_OFFLOAD", "kv-offload", true, false, Type::Bool, "false",
      0, 0,
