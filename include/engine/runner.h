@@ -99,6 +99,11 @@ class DenseRunner {
   // snapshot/split positions to multiples of it so a cached prefill performs the
   // *same* chunk sequence as a full prefill (bit-exact logits).
   int prefill_chunk() const { return static_cast<int>(rows_); }
+  // Streaming prefill state (P/D split): resolved mode (0 off / 1 auto / 2 on), the auto
+  // threshold and the planned GPU expert layer count (for the serve startup banner).
+  int prefill_stream_mode() const { return prefill_stream_mode_; }
+  int prefill_stream_min_tokens() const { return prefill_stream_min_tokens_; }
+  int planned_gpu_moe_layers() const { return gpu_moe_layers_; }
   // Context length actually allocated (max_seq_).  With --ctx 0 / serve auto the
   // loader derives and clamps this from measured free VRAM, so the server reports
   // the real value instead of the requested 0.
@@ -615,7 +620,12 @@ class DenseRunner {
   bool prefill_graph_ = true;
 
   // ---- prefill expert streaming (prototype; ENGINE_PREFILL_STREAM_GPU=1) ----
-  bool prefill_stream_gpu_ = false;
+  int prefill_stream_mode_ = 1;          // 0 off / 1 auto / 2 on (config prefill_stream_gpu)
+  bool prefill_stream_gpu_ = false;      // mode != off (streaming code may be used)
+  int prefill_stream_min_tokens_ = 1500; // auto mode threshold
+  size_t prefill_stream_reserve_ = 0;    // bytes the auto placement keeps free
+  bool prefill_stream_reserve_active_ = false;  // placement actually split + reserved
+  int prefill_stream_planned_layers_ = -1;      // GPU expert layers after the reserve
   bool prefill_stream_active_ = false;
   void* prefill_stream_copy_ = nullptr;          // dedicated H2D copy stream
   // Dedicated compute stream: the legacy default stream implicitly synchronises with all
@@ -640,7 +650,7 @@ class DenseRunner {
   int prefill_stream_installed_k_ = -1;
   int prefill_stream_saved_cpu_begin_ = -1;
   int prefill_stream_layer_limit_ = -1;   // debug: stream only the first N CPU layers
-  void prefill_stream_activate();
+  bool prefill_stream_activate();
   void prefill_stream_deactivate();
   void prefill_stream_schedule_upload(int k);
   bool prefill_stream_begin_layer(int layer_ix);

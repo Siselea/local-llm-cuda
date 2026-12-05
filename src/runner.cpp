@@ -121,6 +121,22 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   cuda::set_stream(stream_);
   cublas::set_stream(stream_);
   auto& cfg = engine::config::Config::get();
+  {
+    // Prefill expert streaming (P/D split): auto = only for MoE models that have to offload
+    // experts to the CPU and prompts of at least prefill_stream_min_tokens.  The config
+    // layer already resolves CLI/env/config precedence, so the raw string is all we need.
+    std::string mode = cfg.get_string("prefill_stream_gpu");
+    for (char& c : mode) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (mode == "on" || mode == "1" || mode == "true" || mode == "yes") prefill_stream_mode_ = 2;
+    else if (mode == "off" || mode == "0" || mode == "false" || mode == "no" || mode == "none")
+      prefill_stream_mode_ = 0;
+    else prefill_stream_mode_ = 1;  // "auto" (and any unknown value keeps the safe default)
+    prefill_stream_min_tokens_ = static_cast<int>(cfg.get_int("prefill_stream_min_tokens"));
+    if (prefill_stream_min_tokens_ < 0) prefill_stream_min_tokens_ = 0;
+    const int res_mb = static_cast<int>(cfg.get_int("prefill_stream_reserve_mb"));
+    prefill_stream_reserve_ = res_mb > 0 ? static_cast<size_t>(res_mb) << 20 : 0;
+    prefill_stream_gpu_ = prefill_stream_mode_ != 0;
+  }
   if (cfg.get_bool("no_graph")) use_graph_ = false;
   if (cfg.was_set("gpu_experts")) gpu_experts_ = static_cast<int>(cfg.get_int("gpu_experts"));
   {
@@ -301,13 +317,50 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                            (static_cast<size_t>(256) << 20);
     const size_t free_now = cuda::mem_info().free_bytes;
     const int want_rows = static_cast<int>(rows_);
+    // Streaming prefill needs the whole prompt in one pass (one upload per CPU layer);
+    // pick the largest row cap for which the streaming VRAM budget still fits: fixed
+    // weights + KV + activations + margins + the staging arena + at least three GPU
+    // expert layers (fewer would make decode clearly worse).
+    size_t stream_row_cap = 0;
+    if (prefill_stream_mode_ != 0 && ir_.moe.n_expert > 0) {
+      const size_t expert_bytes = static_cast<size_t>(ir_.expert_bytes());
+      int n_moe = 0;
+      for (const auto& ly : ir_.layers)
+        if (ly.n_expert_tensors > 0) ++n_moe;
+      const size_t per_layer = n_moe ? expert_bytes / static_cast<size_t>(n_moe) : 0;
+      const size_t staging = std::min(
+          prefill_stream_reserve_, 2 * per_layer + (256ull << 20));
+      const size_t extra = static_cast<size_t>(cfg.get_int("vram_extra_reserve_mb")) << 20;
+      const size_t margin = static_cast<size_t>(cfg.get_int("vram_margin_mb")) << 20;
+      const size_t row_cap = std::min<size_t>(
+          static_cast<size_t>(cfg.get_int("prefill_rows_max")), ctx_chunk_cap);
+      for (size_t cand = row_cap; cand >= 64; cand /= 2) {
+        const size_t need = weights + kv_total +
+                            activation_bytes(static_cast<int>(cand)) + margin + extra +
+                            staging;
+        const size_t expert_budget = free_now > need ? free_now - need : 0;
+        const size_t layers = per_layer ? expert_budget / per_layer : 0;
+        if (layers >= 3) {
+          stream_row_cap = cand;
+          break;
+        }
+      }
+      if (stream_row_cap > rows_) rows_ = stream_row_cap;
+      if (stream_row_cap)
+        std::fprintf(stderr,
+                     "[ctx] prefill stream: rows=%zu (staging %.0f MiB, expert budget for "
+                     "at least 3 GPU layers)\n",
+                     stream_row_cap, static_cast<double>(staging) / 1048576.0);
+    }
     // MoE expert bytes are NOT part of ir_.fixed_bytes() (they are placed later), yet on a
     // 35B they dominate VRAM (15 layers x 448 MiB).  Growing the prefill chunk against a
     // budget that ignores them is what pushed the 35B to "free=0 MiB" and 3-4 tok/s
-    // (driver paging).  For MoE models keep the conservative default chunk.
+    // (driver paging).  For MoE models keep the conservative default chunk unless the
+    // streaming budget above explicitly allows a single pass.
     const bool has_experts = ir_.moe.n_expert > 0;
     const auto fits = [&](size_t rows) {
-      if (has_experts && rows > static_cast<size_t>(want_rows)) return false;
+      if (has_experts && rows > static_cast<size_t>(want_rows) && rows > stream_row_cap)
+        return false;
       return (weights + kv_total + activation_bytes(static_cast<int>(rows)) + reserve) <=
              free_now;
     };
@@ -594,7 +647,14 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
     // enforces the same number against *measured* free VRAM while loading, so a
     // violated estimate is corrected layer by layer instead of paging the driver.
     const size_t margin = static_cast<size_t>(cfg.get_int("vram_margin_mb")) << 20;
-    const size_t avail = budget > fixed + margin ? budget - fixed - margin : 0;
+    size_t avail = budget > fixed + margin ? budget - fixed - margin : 0;
+    // P/D split: when this MoE model cannot keep all experts in VRAM the streaming
+    // prefill path needs a staging arena; reserve it before deciding the layer count so
+    // the two placements agree (and so a later request cannot run out of VRAM).
+    if (prefill_stream_mode_ != 0 && expert_bytes > avail && prefill_stream_reserve_) {
+      avail = avail > prefill_stream_reserve_ ? avail - prefill_stream_reserve_ : 0;
+      prefill_stream_reserve_active_ = true;
+    }
     // Layer-granular placement (llama.cpp --n-cpu-moe semantics): whole MoE layers
     // stay on the GPU or move to the CPU as a unit. Splitting every layer's experts
     // forces a host round-trip in every MoE layer and is ~3x slower.
@@ -609,6 +669,11 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
     layers_fit = std::max(0, std::min(n_moe_layers, layers_fit));
     gpu_moe_layers_ = layers_fit;
     planned_gpu_moe_layers_ = layers_fit;
+    if (prefill_stream_reserve_active_) {
+      prefill_stream_planned_layers_ = layers_fit;
+      std::fprintf(stderr, "[placement] prefill_stream reserve=%.1f GiB -> gpu_layers=%d\n",
+                   static_cast<double>(prefill_stream_reserve_) / (1ull << 30), layers_fit);
+    }
     if (gpu_layers_explicit_) {
       const int want = static_cast<int>(cfg.get_int("gpu_layers"));
       // An explicit request is a ceiling for the *planned* residency; the measured
@@ -2989,6 +3054,12 @@ std::vector<float> DenseRunner::forward_impl(const std::vector<int>& tokens, int
     return out;
   }
 
+  // Streaming prefill is a single-pass path: it needs the prompt to fit one chunk and
+  // (in auto mode) the prompt to be long enough for the upload cost to be amortised.
+  const bool stream_candidate =
+      prefill_stream_gpu_ && n > 1 && n <= static_cast<int>(rows_) &&
+      (prefill_stream_mode_ == 2 ||
+       (prefill_stream_mode_ == 1 && n >= prefill_stream_min_tokens_));
   const auto fwd_t_entry = std::chrono::steady_clock::now();
   const auto acc_t_entry = std::chrono::steady_clock::now();
   prof_acc::tick_warm(n);
@@ -3062,7 +3133,7 @@ std::vector<float> DenseRunner::forward_impl(const std::vector<int>& tokens, int
   // position-agnostic (the position lives in pos_dev_, uploaded before the launch), so
   // one graph per token count is valid for every chunk boundary.
   static const bool pf_graph = prefill_graph_;
-  if (n > 1 && use_graph_ && pf_graph) {
+  if (n > 1 && use_graph_ && pf_graph && !stream_candidate) {
     auto& slot = prefill_graphs_[n];
     if (!slot) {
       // The fp16 staging buffer must be big enough before capture starts: allocating
@@ -3117,11 +3188,27 @@ std::vector<float> DenseRunner::forward_impl(const std::vector<int>& tokens, int
     }
     // Streaming prefill is only meaningful as a single pass (one upload per layer):
     // require the prompt to fit the activation row cap (--prefill-rows).
-    const bool stream_here =
-        prefill_stream_gpu_ && n > 1 && n <= static_cast<int>(rows_);
-    if (stream_here) prefill_stream_activate();
-    run_pipeline(n, start_pos, last_row_only);
-    if (stream_here) prefill_stream_deactivate();
+    const bool stream_active = stream_candidate && prefill_stream_activate();
+    if (stream_active) {
+      try {
+        run_pipeline(n, start_pos, last_row_only);
+        prefill_stream_deactivate();
+      } catch (const std::exception& e) {
+        // Safety valve: a streaming problem must never fail the request.  Roll the
+        // half-executed pipeline back to the start position and run the existing path.
+        std::fprintf(stderr,
+                     "[pfstream] WARN: streaming prefill failed (%s); falling back to the "
+                     "existing path for this request\n",
+                     e.what());
+        cuda::sync();
+        prefill_stream_deactivate();
+        if (start_pos == 0 && ir_.ssm.variant != "none") reset_kv_and_states();
+        set_position(start_pos);
+        run_pipeline(n, start_pos, last_row_only);
+      }
+    } else {
+      run_pipeline(n, start_pos, last_row_only);
+    }
     if (kProfK && n == 1 && ++kProfToken >= 4)
       cuda::kprof_add_wall(std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - kProfT0).count());
@@ -5105,17 +5192,11 @@ void DenseRunner::load_config_snapshot() {
   if (attn_gqa_min_ctx_ < 0) attn_gqa_min_ctx_ = 0;
   prefill_f16_acc_ = cfg.get_bool("prefill_f16_acc");
   prefill_graph_ = cfg.get_bool("prefill_graph");
-  // Prefill expert streaming (prototype): single-pass prefill with the CPU-resident
-  // experts streamed through a VRAM staging arena.  Env-only for now; the flag must
-  // never change the default path.
-  prefill_stream_gpu_ = ENGINE_ENV_ON("ENGINE_PREFILL_STREAM_GPU");
-  if (prefill_stream_gpu_) {
-    // The layer loop performs host-side copies/prefetch; a chunk graph would freeze that
-    // sequence.  The dense f32 mirror is not needed by this path either.
-    prefill_graph_ = false;
-    prefill_f32_ = false;
-    std::fprintf(stderr, "[pfstream] prefill expert streaming enabled\n");
-  }
+  if (prefill_stream_gpu_)
+    std::fprintf(stderr,
+                 "[pfstream] prefill expert streaming: %s (min_tokens=%d, reserve=%.0f MiB)\n",
+                 prefill_stream_mode_ == 2 ? "on" : "auto", prefill_stream_min_tokens_,
+                 static_cast<double>(prefill_stream_reserve_) / 1048576.0);
   prefill_logits_rows_ = static_cast<int>(cfg.get_int("prefill_logits_rows"));
   layer_graph_ = cfg.get_bool("layer_graph");
   mla_attn_graph_ = cfg.get_bool("mla_attn_graph");
@@ -5196,7 +5277,8 @@ bool DenseRunner::expert_layer_fits_vram(int layer, int moe_index, size_t device
   // those picked free=0 after load).
   const size_t need = device_bytes + extra_bytes + residual + (96ull << 20) +
                       vram_extra_reserve_ +
-                      (ir_.moe.n_expert > 0 ? serve_reserve_ : 0);
+                      (ir_.moe.n_expert > 0 ? serve_reserve_ : 0) +
+                      (prefill_stream_reserve_active_ ? prefill_stream_reserve_ : 0);
   if (mi.free_bytes >= need + vram_margin_bytes_) {
     if (debug_)
       std::fprintf(stderr,
@@ -5291,7 +5373,8 @@ void DenseRunner::apply_auto_vram_layers() {
     // and a promotion must not create that state; when the reserve does not fit, keep the
     // layer on the CPU (explicit --gpu-layers is still available).
     const size_t promo_reserve = std::max(vram_margin_floor_bytes_, vram_margin_bytes_) +
-                                 vram_extra_reserve_ + serve_reserve_ + (1152ull << 20);
+                                 vram_extra_reserve_ + serve_reserve_ + (1152ull << 20) +
+                                 (prefill_stream_reserve_active_ ? prefill_stream_reserve_ : 0);
     if (mi.free_bytes < need + promo_reserve) {
       if (debug_)
         std::fprintf(stderr,
@@ -5656,8 +5739,9 @@ void DenseRunner::run_mla_attention(int layer, int n_tokens, int start_pos) {
 // staging arena so a single-pass prefill runs those layers entirely on the GPU.  Weight
 // bytes are copied verbatim (still quantized), so the GPU kernels see exactly the same
 // slabs as a GPU-resident layer.
-void DenseRunner::prefill_stream_activate() {
-  if (prefill_stream_active_ || ir_.moe.n_expert <= 0) return;
+bool DenseRunner::prefill_stream_activate() {
+  if (prefill_stream_active_ || prefill_stream_mode_ == 0 || ir_.moe.n_expert <= 0)
+    return false;
   const int ne = ir_.moe.n_expert;
   prefill_stream_layers_.clear();
   for (int l = 0; l < ir_.n_layer; ++l) {
@@ -5671,7 +5755,7 @@ void DenseRunner::prefill_stream_activate() {
     if (n >= 0 && n < static_cast<int>(prefill_stream_layers_.size()))
       prefill_stream_layers_.resize(static_cast<size_t>(n));
   }
-  if (prefill_stream_layers_.empty()) return;
+  if (prefill_stream_layers_.empty()) return false;
   // Expert slabs differ per layer on mixed-quant models (35B: Q4_K and Q6_K layers), so
   // record every layer's slab sizes and size the staging buffers for the largest layout.
   prefill_stream_layer_bytes_.clear();
@@ -5690,7 +5774,7 @@ void DenseRunner::prefill_stream_activate() {
       std::fprintf(stderr, "[pfstream] layer %d has an unexpected expert layout; disabled\n",
                    l);
       prefill_stream_layer_bytes_.clear();
-      return;
+      return false;
     }
     for (int part = 0; part < 3; ++part)
       if (sz[part] > prefill_stream_max_bytes_[part]) prefill_stream_max_bytes_[part] = sz[part];
@@ -5730,6 +5814,7 @@ void DenseRunner::prefill_stream_activate() {
                static_cast<size_t>(ir_.moe.n_expert) *
                    (prefill_stream_max_bytes_[0] + prefill_stream_max_bytes_[1] +
                     prefill_stream_max_bytes_[2]) / 1048576);
+  return true;
 }
 
 void DenseRunner::prefill_stream_schedule_upload(int k) {

@@ -338,6 +338,22 @@ const OptionDef kDefs[] = {
      "upper bound for the automatic prefill chunk growth (the chunk starts at "
      "prefill_rows and doubles while activations+KV still fit; larger chunks amortise "
      "the whole-model dequant pass)"},
+    {"prefill_stream_gpu", "ENGINE_PREFILL_STREAM_GPU", "prefill-stream-gpu", true, false,
+     Type::String, "auto", 0, 0,
+     "prefill expert streaming (P/D split): auto|on|off.  Auto = MoE model whose experts "
+     "do not fit VRAM (so some layers live on the CPU) and a prompt of at least "
+     "prefill_stream_min_tokens tokens: the CPU layers' quantized experts are streamed "
+     "through a VRAM staging arena so the prefill pass runs on the GPU.  Off never uses "
+     "it; on uses it for every single-pass prefill.  Default auto."},
+    {"prefill_stream_min_tokens", "ENGINE_PREFILL_STREAM_MIN_TOKENS",
+     "prefill-stream-min-tokens", true, false, Type::Int, "1500", 0, 1 << 20,
+     "auto mode: minimum prompt size (tokens) before streaming prefill is used; shorter "
+     "prompts keep the existing chunked prefill path"},
+    {"prefill_stream_reserve_mb", "ENGINE_PREFILL_STREAM_RESERVE_MB",
+     "prefill-stream-reserve", true, false, Type::Int, "2200", 0, 1 << 20,
+     "VRAM (MiB) the automatic placement keeps free for the streaming staging arena "
+     "(two slots, one layer's experts each) when it has to split a MoE model.  Measured "
+     "on the 35B: 2.2 GiB -> 7-8 GPU expert layers, which still leaves decode unchanged"},
     {"prefill_graph", "ENGINE_PREFILL_GRAPH", "prefill-graph", false, false, Type::Bool, "false",
      0, 0,
      "capture/replay a whole-pipeline CUDA graph per prefill chunk size (one launch "
