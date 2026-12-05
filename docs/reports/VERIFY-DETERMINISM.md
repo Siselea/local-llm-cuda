@@ -201,3 +201,17 @@ GPU 融合 decode 内核。代码审计定位到 **两处 float atomicAdd 归约
 - 性能代价与全量回归待干净窗口补测；若干净窗口显示 >5% 回退，按 lead 方案改默认 `auto` 策略/优化。
 - **MTP 仍不默认化**：本次修复只消除随机性；batch-verify 与 serial decode 的确定性数值差仍存在
   （MTP-V012 §4），gate 1（逐 token 与 plain 一致）不会因此通过。
+
+## 9. 最终 gate 结果与默认值结论（2026-12-05）
+
+| 项 | 结果 |
+|---|---|
+| **性能判据**（35B ctx4096，n=120，serve greedy，各 3 次中位数） | `off` 24.5 tok/s（40.8 ms/token） vs `auto` 23.9 tok/s（41.8 ms/token）⇒ **回退 2.4%（≤5% ✓）** |
+| **`tools/verify.sh`**（含 determinism gate + 全部单测 + planner parity） | **ALL GREEN**（VERIFY_EXIT=0；determinism gate：跨进程 token 相同 + batch-forward bits 相同） |
+| **`tools/gen_regression.sh`** | **10 passed, 0 failed（GREEN）** |
+| 背景占用（如实记录） | Edge×3 + Motrix + explorer/TextInputHost/SearchHost 等桌面进程；无引擎/bench 进程 |
+
+**结论：默认 `deterministic = auto`（= on）保持**。2.4% 的 decode 代价换逐 token 可复现的
+greedy 输出，在 gate 的 5% 预算内；`--deterministic=off` 保留给极限性能场景。
+MTP 仍不默认化（本次只消除随机性，batch-verify 与 serial decode 的确定性数值差仍在，
+MTP-V012 §4）。
