@@ -73,7 +73,21 @@ def main(argv=None):
         print(r.stdout + r.stderr)
         return 1
     pin_doc = json.loads(pin.read_text(encoding="utf-8"))
+    # Lead's semantics unit test: a *real* (frequency) permutation and the identity
+    # permutation must emit identical tokens; both must equal the baseline.
+    ident = base / "identity_pin.json"
+    ne = int(pin_doc.get("n_expert", 0))
+    ident.write_text(json.dumps({
+        "n_layer": pin_doc.get("n_layer", 0), "n_expert": ne,
+        "top_n": args.top, "tokens": pin_doc.get("tokens", 0),
+        "coverage_top_n_pooled": 100.0 * args.top / max(1, ne),
+        "layers": [{"layer": l["layer"], "ids": list(range(ne)), "coverage": 0.0}
+                   for l in pin_doc.get("layers", [])],
+    }), encoding="utf-8")
 
+    ident_run = run(args.engine, args.model,
+                    {"ENGINE_EXPERT_PIN_FILE": str(ident.resolve()),
+                     "ENGINE_EXPERT_PIN_TOP": str(args.top)})
     base_run = run(args.engine, args.model, {})
     pinned_run = run(args.engine, args.model,
                      {"ENGINE_EXPERT_PIN_FILE": str(pin.resolve()),
@@ -82,6 +96,11 @@ def main(argv=None):
         print("check_expert_pin: FAIL engine run failed")
         print(base_run.stderr[-800:])
         print(pinned_run.stderr[-800:])
+        return 1
+    if gen_line(base_run.stdout) != gen_line(ident_run.stdout):
+        print("check_expert_pin: FAIL identity-permutation pin differs from baseline")
+        print("  base  :", gen_line(base_run.stdout))
+        print("  ident :", gen_line(ident_run.stdout))
         return 1
     if gen_line(base_run.stdout) != gen_line(pinned_run.stdout):
         print("check_expert_pin: FAIL pinned tokens differ from baseline")

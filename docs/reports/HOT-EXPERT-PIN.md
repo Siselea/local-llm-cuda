@@ -146,3 +146,55 @@ python tools/pin_ab.py --model <35B> --pin-dir ../build --pins 16,32,64   --ids 
 pin 模式下每层都要保留 host 量化 slabs（`h_*_bytes`，35B 全模型 ≈18 GiB 主机内存）并
 逐层读到 host 再上传前 N 个专家；baseline 只有 CPU 层需要 host 拷贝。因此 **加载时间和
 host RAM 会增加**（预计 +10-20 s / +数 GiB），需在报告里记录，不影响 decode tok/s 判定。
+
+---
+
+## 7. Stage 3：首轮 35B A/B（环境干净时）与当前结论
+
+### 7.1 首轮数据（217-token 单 prompt，ctx 4096，n=128，pin 文件为 lead 生成的 35b_pinN.json）
+| 配置 | decode | 相对 baseline | tokens==baseline | placement |
+|---|---|---|---|---|
+| baseline（默认层粒度放置） | **23.0 tok/s**（43.8 ms/token） | 1.00× | — | gpu_moe_layers=9 |
+| pin32（真实频率排列） | **15.0 tok/s**（68.0 ms/token） | **0.65×** | **否**（见 7.2） | `expert_pin: 32/layer, VRAM=2.27 GiB, coverage=72.4%` |
+
+复跑时被用户应用（Edge×3 + Motrix）污染，baseline 掉到 15.0 tok/s，按约定停跑：**上表是第一轮相对干净的数据，复跑数据作废**。
+
+### 7.2 正确性：identity 排列通过、真实排列失败（35B 专有的 bug，未修完）
+- **35B identity 排列**（pin 文件 ids=[0..255] 升序、仍只让 32 个专家驻 GPU）：
+  tokens 与 baseline **逐 token 完全一致**（`3177 34756 364 1141 …`）⇒ 混合放置、part-GPU 分流、
+  old→new 路由映射框架本身是对的。
+- **35B 真实频率排列**（35b_pin32）：tokens 变成 prompt 自复制（`6511 314 9338 …`），
+  说明 GPU 集 / host 集与映射之间还有一处不一致 **只在 35B 的排列数据上暴露**
+  （identity 掩盖、tiny fixture 与 reversed-tiny 排列都通过）。
+- 35B 与 tiny 的差异：40 层 / 256 专家 / **gate/up 全 Q4_K、down 混 Q4_K/Q6_K 两种类型**、
+  expert slab 589,824 B（gate/up）与 860,160 B（Q6_K down）。
+  下一步诊断（需要一次短窗口，3 个 35B 运行即可定位）：
+  1. order = 反转 top32 + 其余升序（只动 GPU 集内部顺序，host 集不变）
+  2. order = 前 32 升序 + 其余**反转**（只动 host 集顺序）
+  3. 若 1 失败 ⇒ GPU 拷/映射侧；若 1 通过、2 失败 ⇒ host slab 重排侧
+- 单元测试已加入 `tools/check_expert_pin.py`：**真实频率排列 vs identity 排列 vs baseline
+  三者 tokens 必须逐 token 一致**（tiny fixture 当前 PASS；35B 修好后用它回归）。
+
+### 7.3 性能结论：按现行 per-expert launch 机制，热专家 pin **不通过**
+- 基线 23.0 tok/s → pin32 **15.0 tok/s（0.65×）**，不是"提升不足 10%"，而是**倒退 35%**。
+- 归因（与预判一致）：35B decode 每 token 走 40 个 MoE 层；pin 模式下每层约 5–6 个被选
+  GPU 专家，每个专家 5–6 次小 kernel（gather / gate / up / silu / down / scatter）⇒
+  **≈1200 次 launch/token**；WDDM 每次 ~15–25 µs ⇒ 18–30 ms/token 的纯提交开销，
+  正好解释 68 − 44 ≈ 24 ms 的差距。GPU 专家省下的计算被 launch 开销吃掉。
+- **grouped GEMM 组件（prefill 用）不能直接救 decode**：它是为 m>8 的 prefill 批量 GEMM
+  （多源 dequant→f16 slab→cublasGemmGroupedBatchedEx）设计的；decode 是 m=1 的 GEMV，
+  且 pin 的权重已在 GPU 上按量化格式常驻，不需要 dequant。
+  真正能把 ~1200 → ~100 次 launch 的做法是**新的 batched expert GEMV**：
+  每层用 2–3 个 kernel（gate+up+silu 一个、down+scatter 一个）处理所有被选 GPU 专家
+  （pointer array + slot 列表，类似现有 fused 路径但支持 gpu_n<ne）。工作量约 1–2 天
+  （新 kernel + 集成 + 数值/性能验证），并且还要减少每层 host 同步（40 次 → 目前 27 次基线）。
+  估：若 launch 开销从 ~24 ms 降到 ~3 ms，pin32 ≈ 46 ms ≈ baseline；GPU 份额 25%→72% 的
+  计算收益才有机会体现（→ 可能 28–32 tok/s）。**这是"热专家 pin 成立"的前置条件。**
+- 建议：当前 pin 实现**不作为 v0.1.13 的候选**（负结果）；若仍想走 decode 异构协同，
+  优先级应是把精力放到 **P3（CPU/GPU 异步重叠）**；batched expert GEMV 只作为可选 spike，
+  在 P3 之后再评估。
+
+### 7.4 其它实测记录
+- pin 模式装载：`[placement] expert_pin: 32/layer, VRAM=2.27 GiB, coverage=72.4%`，装载成功、
+  未触发自动降级；host 侧为每层保留全部 256 专家的量化 slabs（35B ≈18 GiB 主机内存），
+  加载时间明显增加（未精确计时，需在干净窗口补测）。
