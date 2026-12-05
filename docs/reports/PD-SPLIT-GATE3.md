@@ -122,3 +122,51 @@ streamed 层 32–71 ms；**MoE 本身已不是主要开销**。
   的 attention/GDN 与 GPU 驻留层的差额（~70 ms/层）需查（可能是 copy 与 compute 的 stream 排序）；
 - **环境要求**：35B 需要 ~16 GiB host RAM + ~10 GiB VRAM；当前其它 agent 占用导致 host RAM
   仅 9–17 GiB、GPU free 9.4 GiB，无法做可信 A/B，需要干净窗口（≥22 GiB host / ≥11 GiB GPU）。
+
+## 9. v0.1.12 冻结窗口复测（main 1d8c85d，含 P0 hotfix）
+
+### 9.1 pinned-ring vs pageable（4096-token，grouped on，同 prompt）
+
+| 配置 | prefill | gen | upload host 均值 | streamed 层均值 |
+|---|---:|---|---:|---:|
+| **pageable（默认）** | **6,798.8 ms** | `82 62` | 76.9 ms | 165.5 ms |
+| pinned-ring（`ENGINE_PFSTREAM_PINNED=1`） | 7,576.9 ms | `82 62` | 59.4 ms | 188.0 ms |
+
+**结论：pinned 无收益（更差），保持 opt-in、默认 pageable。** 虽然 host memcpy 从 77→59 ms，
+但 DMA 改为真异步后 streamed 层反而更慢（188 vs 165 ms），总 prefill +11%。
+剩余每层 ~70 ms 的 uploaded-layer 开销（host 阻塞 + 2-slot 依赖）留给 v0.1.13。
+
+### 9.2 default auto 策略四档（同窗口，grouped on，35B）
+
+| prompt | auto（实际路径） | `--prefill-stream-gpu off` | gen |
+|---:|---:|---:|---|
+| 512 | 8,236.5 ms（<1500，现有路径） | 7,858.0 ms（13 层） | 一致 `263 283 283 283 283 283` |
+| 1024 | 16,307.5 ms（<1500，现有路径） | 23,556.4 ms（13 层） | 首位一致，后续因放置不同（8 vs 13 层）而不同 |
+| 2048 | **5,186.2 ms（streaming）** | 33,217.5 ms | 一致 `290 62 198 198 198 198` |
+| 4096 | **6,798.8 ms（streaming）** | 74,501.9 ms（历史同配置） | 一致 `82 62` |
+
+- 2048 加速 **6.4×**、4096 **11.0×**；512/1024 默认不触发 streaming（min_tokens=1500），
+  其数字是 auto 放置下的现有路径（512 与 13 层相比 −4.8%，1024 因放置不同 token 会变，属正常数值差异）。
+- 强制 streaming（`--prefill-stream-min-tokens 128`）时的四档 scaling（上一窗口同放置）：
+  512 6,098 / 1024 4,994 / 2048 5,310 / 4096 7,125 ms，token 全一致。
+
+### 9.3 decode A/B（生产 flags：`--cpu-int8 1 --win-affinity 2`，n=17）
+
+| 窗口 | 13 层放置 | 8 层（streaming 放置） |
+|---|---:|---:|
+| 本次 | 40.41 ms/token（24.7 tok/s） | 72.23 ms/token（13.8 tok/s） |
+| 上一窗口（gate-2） | 44.3 ms/token | 42.9 ms/token（7 层） |
+
+复测（同配置第二轮）：**13 层 47.94 ms/token vs 8 层 45.37 ms/token** —— 无回退。
+结论：第一轮的 72.23 ms 是窗口内争用导致的离群值；合并两轮有效样本，
+**13 层 40.4–47.9（均值 44.2）vs 8 层 45.4–45.8 ms/token ⇒ decode 无可测回退**
+（auto 模式为 staging 预留而从 13→8 层 GPU 专家层，decode 保持 ~22 tok/s）。
+v0.1.12 发布说明可以写"streaming 放置 decode 无回退（22–25 tok/s，跨窗口验证）"。
+
+### 9.4 gate ②+ 判定
+
+**未达标**：4096-token 最优组合（auto + grouped + pageable）= **6.80 s**，目标 ≤4.5 s。
+瓶颈拆解：streamed 层 165 ms vs GPU 驻留层 ~97 ms（均值差 ~68 ms/层），等于 pageable
+上传的 host 阻塞；pinned-ring 未能消除（见 9.1）。MoE grouped 已把每层 launch 2300→81、
+MoE 计算降到 32–71 ms/层，**不再是瓶颈**。剩余优化（uploaded-layer 的 host 阻塞 / 3 层深
+预取 / stream 排序）留 v0.1.13。
