@@ -3722,9 +3722,14 @@ int layout_content(bool apply, bool scroll_visible) {
     if (!apply || h == nullptr) return;
     const int top = g_topbar_h + py - g_scroll;
     const int height = std::max(1, hh);
-    // Child windows are not clipped to the scroll viewport by Windows, so hide
-    // whatever is outside it instead of letting it paint over the bottom bar.
-    const bool visible = (top + height > g_topbar_h) && (top < g_topbar_h + g_view_h);
+    // Child windows are not clipped to the scroll viewport by Windows: a control
+    // that only partially overlaps the viewport still paints over the top bar or
+    // the fixed bottom action bar (the parent paints first, children last).  So
+    // only fully contained controls are shown; the others are hidden until the
+    // user scrolls them into the viewport.
+    const int view_top = g_topbar_h;
+    const int view_bottom = g_topbar_h + g_view_h;
+    const bool visible = (top >= view_top) && (top + height <= view_bottom);
     if (!visible) {
       ShowWindow(h, SW_HIDE);
       return;
@@ -3987,6 +3992,11 @@ void paint_root(HDC dc) {
   RECT content{0, topbar, g_client_w, barTop};
   FillRect(dc, &content, g_br_panel);
 
+  // Section headers and borderless-edit frames live in the scroll viewport only:
+  // clip them so a partially scrolled row cannot bleed over the top bar or into
+  // the fixed bottom action bar.
+  const int savedClip = SaveDC(dc);
+  IntersectClipRect(dc, 0, topbar, g_client_w, barTop);
   for (const auto& h : g_painted) {
     const int y = topbar + h.y - g_scroll;
     if (y + h.h < topbar || y > barTop) continue;
@@ -4004,6 +4014,7 @@ void paint_root(HDC dc) {
     if (fr.bottom < topbar || fr.top > barTop) continue;
     rounded_fill(dc, fr, S(5), g_pal.bg, g_pal.border);
   }
+  RestoreDC(dc, savedClip);
   // bottom action bar
   RECT bar{0, barTop, g_client_w, g_client_h};
   FillRect(dc, &bar, g_br_bg);
