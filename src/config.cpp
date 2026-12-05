@@ -131,6 +131,11 @@ const OptionDef kDefs[] = {
      "CPU-layer tail: let add_three_inplace read the host-expert partial sums directly "
      "from mapped (device-addressable) pinned memory instead of a pinned H2D copy "
      "followed by a dependent kernel (zero-copy over PCIe)"},
+    {"router_async", "ENGINE_ROUTER_ASYNC", "router-async", true, false, Type::Bool, "false",
+     0, 0,
+     "CPU-expert layers: wait only for the router logits/activation copies (completion "
+     "event on a dedicated copy stream) instead of a full cuda stream sync.  Deterministic: "
+     "same bytes, only the wait primitive changes.  Off by default (A/B measured)"},
     {"cpu_dual_stream", "ENGINE_NO_CPU_DUAL_STREAM", "no-cpu-dual-stream", false, true,
      Type::Bool, "true", 0, 0,
      "run the CPU-layer shared-expert block on a second stream, concurrently with the "

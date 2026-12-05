@@ -1632,6 +1632,10 @@ DenseRunner::~DenseRunner() {
     cuda::destroy_stream(prefill_stream_copy_);
     prefill_stream_copy_ = nullptr;
   }
+  if (router_copy_stream_) {
+    cuda::destroy_stream(router_copy_stream_);
+    router_copy_stream_ = nullptr;
+  }
   if (cuda::capturing_active())
     std::fprintf(stderr, "[cuda] WARN capture still open at shutdown\n");
   if (expert_trace_dev_ready_ && expert_trace_on()) {
@@ -3750,18 +3754,41 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   std::vector<float> rl_owned;
   const float* rl = nullptr;
   const bool dl_routing = !fixed_route && !use_dev;
+  const bool router_async =
+      dl_routing && router_async_ && n_tokens == 1 && !graph_capture_ &&
+      !ENGINE_ENV_ON("ENGINE_KPROF") && !ENGINE_ENV_ON("ENGINE_PROFILE") &&
+      !ENGINE_ENV_ON("ENGINE_DUMP");
   if (dl_routing) {
     const size_t rl_bytes = static_cast<size_t>(n_tokens) * ne * 4;
     rl_pin_.resize(rl_bytes);
-    // async: the single sync happens after the activation copy below (one flush per
-    // CPU layer instead of three)
-    router_logits_.download_async(rl_pin_.data(), rl_bytes);
-    // The activation copy is independent of routing: enqueue it now so a single
-    // stream sync covers both (one WDDM flush per CPU layer).
     const size_t n_elems_pre = static_cast<size_t>(n_tokens) * hidden_;
-    if (gpu_n_pre < ne) {
-      hn_pin_.resize(n_elems_pre * 4);
-      hn_.download_async(static_cast<float*>(hn_pin_.data()), n_elems_pre * 4);
+    if (gpu_n_pre < ne) hn_pin_.resize(n_elems_pre * 4);
+    if (router_async) {
+      // Prototype: the main stream may still be draining the attention/ssm kernels when
+      // the router GEMM completes; the host only needs the router logits and hn bytes.
+      // Record one event after the router GEMM and run both pinned copies on a dedicated
+      // copy stream, then wait for *that* copy completion instead of the whole stream.
+      if (!router_copy_stream_) router_copy_stream_ = cuda::create_stream();
+      if (!router_ready_ev_) router_ready_ev_ = std::make_unique<cuda::Event>();
+      if (!router_copy_ev_) router_copy_ev_ = std::make_unique<cuda::Event>();
+      router_ready_ev_->record_on(cuda::current_stream());
+      router_ready_ev_->stream_wait(router_copy_stream_);
+      void* saved_stream = cuda::current_stream();
+      cuda::set_stream(router_copy_stream_);
+      router_logits_.download_async(rl_pin_.data(), rl_bytes);
+      if (gpu_n_pre < ne)
+        hn_.download_async(static_cast<float*>(hn_pin_.data()), n_elems_pre * 4);
+      router_copy_ev_->record_on(router_copy_stream_);
+      cuda::set_stream(saved_stream);
+    } else {
+      // async: the single sync happens after the activation copy below (one flush per
+      // CPU layer instead of three)
+      router_logits_.download_async(rl_pin_.data(), rl_bytes);
+      // The activation copy is independent of routing: enqueue it now so a single
+      // stream sync covers both (one WDDM flush per CPU layer).
+      if (gpu_n_pre < ne) {
+        hn_.download_async(static_cast<float*>(hn_pin_.data()), n_elems_pre * 4);
+      }
     }
   } else {
     rl_owned.assign(static_cast<size_t>(n_tokens) * ne, 0.f);
@@ -3837,7 +3864,11 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
     }
   }
   if (dl_routing) {
-    cuda::stream_sync();
+    if (router_async) {
+      router_copy_ev_->synchronize();
+    } else {
+      cuda::stream_sync();
+    }
     rl = static_cast<const float*>(rl_pin_.data());
   }
   const auto acc_t_route0 = std::chrono::steady_clock::now();
@@ -5435,6 +5466,7 @@ void DenseRunner::load_config_snapshot() {
   mla_attn_graph_ = cfg.get_bool("mla_attn_graph");
   cpu_layer_ffn_graph_ = cfg.get_bool("cpu_layer_ffn_graph");
   cpu_dual_stream_ = cfg.get_bool("cpu_dual_stream");
+  router_async_ = cfg.get_bool("router_async");
   tail_zero_copy_ = cfg.get_bool("tail_zero_copy");
   // head_topk_max is read directly in the constructor (it sizes the graph buffers).
   no_graph_cfg_ = cfg.get_bool("no_graph");

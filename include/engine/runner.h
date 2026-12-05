@@ -584,7 +584,13 @@ class DenseRunner {
   bool mla_attn_graph_ = true; // config: per-layer CUDA graph for the MLA attention segment
   bool no_graph_cfg_ = false;  // config: --no-graph disables every capture path
   bool cpu_layer_ffn_graph_ = true;  // config: graph for the shared-expert block of CPU layers
-  bool cpu_dual_stream_ = true;      // config: overlap that block with the host GEMV
+  bool cpu_dual_stream_ = true;
+  // router_async prototype: wait for the router/hn copy completion event only (instead
+  // of a full stream sync) on CPU-expert decode layers.
+  bool router_async_ = false;
+  void* router_copy_stream_ = nullptr;
+  std::unique_ptr<cuda::Event> router_ready_ev_;
+  std::unique_ptr<cuda::Event> router_copy_ev_;      // config: overlap that block with the host GEMV
   bool tail_zero_copy_ = true;       // config: let add3 read the host part over PCIe
   // Second stream for the CPU-layer shared-expert block: on decode it waits for hn_
   // (event on the main stream) and then runs concurrently with the routing round-trip
