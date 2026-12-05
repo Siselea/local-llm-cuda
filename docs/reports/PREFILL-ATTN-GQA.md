@@ -98,3 +98,48 @@ RTX 3060 12GB 实测 HBM ≈ 336 GB/s ⇒ **下限 ≈ 102 ms**。`attn_tiled_pr
   已到 f32 KV 的 HBM 理论下限；9B/Coder 等 rep≤4 模型路径不变（R=4 kernel 未改语义）。
 - 若要继续压 layer 总时间：① KV 量化/f16（流量减半 → attention ~55–60 ms）；② layer-major
   重构减少非 attention 的 ~99 ms。建议在 P/D streaming prefill 任务里按 ①+② 一起评估。
+
+
+---
+
+## 6. 追加：量化 KV（Q8_0 / Q4_0）版 prefill GQA（分支 perf/prefill-attn-gqa-f16kv）
+
+### 动机
+f32 KV 下 attention 已贴 HBM 地板（34.4 GB → ~102 ms）。量化 KV 把流量降到 Q8_0 9.1 GB、
+Q4_0 4.8 GB，理论上可到 ~27 / ~15 ms。**注意：引擎目前只有 f32 / Q8_0 / Q4_0 三种 KV 类型，
+没有独立的 f16 KV 类型**（f16 需要新的 kv_type 写入/分配/decode 全链路，超出本次范围）；
+Q8_0 的 0.27× 流量比 f16 的 0.5× 更省，因此先做 Q8_0/Q4_0 版本。
+
+### 实现
+`attn_tiled_pre_gqa2x4_q`：与 f32 2x4 相同的两 warp/row 布局，K/V 通过 `kv_get()` 系列
+（`kv_block_bytes`/`kv_row_bytes`，与 `kv_write_q` 和 v0.1.9 修好的 decode 映射同一套）
+解码。D=256 时 e0=lane*8 ⇒ 每个 lane 的 8 维恰在一个 32 值块内，因此 block 头/scale 每
+key 每 lane 只读一次。dispatch：`gqa_rep==8 && head_dim==256 && kv_type!=0`（f32 仍走
+f32 2x4 kernel）。
+
+### 正确性（`tests/test_prefill_attn_gqa_quant.cpp`，8 checks GREEN）
+- 与同量化字节的 `attn_tiled_pre`（既有 quant 参考内核）**rel_l2 < 1e-5**（映射完全一致）；
+- 与 f32 路径（host 反量化 K/V）的差异与参考内核自身的量化误差一致（`ours==ref`，
+  即剩余误差全部来自量化本身，不是映射 bug）。
+- 过程中抓到并修掉一个真实 bug：曾把每 lane 的 K 块 scale 提到 warp 归约之后
+  （`dots *= dqk`）——K 的 scale 是**每 lane 各自块的**，必须在归约前乘；V 可以提取
+  （每个 lane 只累加自己维）。修复后回归通过。
+
+### 性能（35B attention 形状 M=4096, D=256, n_kv=2, rep=8；同机测量）
+| KV 类型 | 旧路径（generic `attn_tiled_pre`，quant） | 新 2x4 quant kernel | 加速 |
+|---|---|---|---|
+| Q8_0 | 711–862 ms | **125–144 ms** | **5.7–6.0×** |
+| Q4_0 | 760–1232 ms | **126–161 ms** | **6.0–7.7×** |
+| f32（对照） | — | 102–121 ms（f32 2x4 kernel） | — |
+
+结论：
+- 对**使用量化 KV 的模型**这是纯赚：prefill attention 从 ~0.7–1.2 s 降到 ~0.13–0.16 s
+  （6–8×）。量化 KV 用户本来就不能走 f32 路径（cache 是量化存储），所以这是他们的最好选择。
+- 但它仍比 f32 2x4（~102–121 ms）慢 ~20–30%，**不能**达到理论的 ~27 ms：kernel 现在是
+  ALU/寻址瓶颈而非带宽（9.1 GB / 144 ms ≈ 63 GB/s ≪ 336 GB/s）。原因：Q8_0/Q4_0 布局是
+  2 字节对齐（每 32 值一块、半字 scale 打头），无法用 float4/uint4 向量化读取，每 lane 每
+  key 要做 8 次字节/半字 load + 解包；且 warp 内 32 lane 的访问跨 8 个 34B 块，合并度有限。
+- 因此 dispatch 只在 `kv_type != 0` 时启用；**f32 默认路径不变**（35B 默认 f32，不受影响）。
+- 想要进一步把 attention 压到 ~55 ms：需要 f16 KV 类型（流量 0.5×，且 f16 行是 2 字节对齐
+  但可 8 字节向量化读取），但那需要引擎新增 kv_type=3 全链路（写入、分配、decode、量化
+  layout），建议单独立项；或者接受 ~102 ms 的 f32 地板。

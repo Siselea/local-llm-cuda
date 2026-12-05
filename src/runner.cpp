@@ -415,6 +415,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                     kernels::kTopkFinal + kernels::kKvQuantCommon + kernels::kKvWriteQ +
                     kernels::kAttnTiled + kernels::kAttnCombine + kernels::kDequantF16 +
                     kernels::kAttnTiledPre + kernels::kAttnTiledPreGqa + kernels::kAttnTiledPreGqa2x4 +
+                    kernels::kAttnTiledPreGqa2x4Q +
                     kernels::kAttnTiledGqa +
                     kernels::kGdDelta128Smem +
                     kernels::kGdDelta128Reg + kernels::kF16ToF32 + kernels::kGeluMul +
@@ -467,6 +468,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_attntiledgqa_ = mod_->kernel("attn_tiled_gqa");
   k_attntiledpregqa_ = mod_->kernel("attn_tiled_pre_gqa");
   k_attntiledpregqa2x4_ = mod_->kernel("attn_tiled_pre_gqa2x4");
+  k_attntiledpregqa2x4q_ = mod_->kernel("attn_tiled_pre_gqa2x4_q");
   k_attncombine_ = mod_->kernel("attn_combine");
   k_repackbm_ = mod_->kernel("repack_block_major");
   k_gemvq80bm_ = mod_->kernel("gemv_q8_0_bm");
@@ -1301,6 +1303,18 @@ void DenseRunner::run_attn(LayerW& L, int n_tokens, int start_pos, cuda::Buffer&
                   &pp,  &nh,  &nkv, &d,      &ms,  &kt,  &ns, &stride};
   (void)rows_s;
   const int gqa_rep = n_kv_ > 0 ? n_head_ / n_kv_ : 1;
+  // Quantized KV (q8_0/q4_0) drops the attention K/V traffic to 0.27x/0.14x of f32,
+  // which is the only way below the f32 HBM floor (~102 ms at M=4096); same two
+  // 4-head warps per row, decode via kv_get() (the shared mapping).
+  if (!split && attn_pre_rows_ > 1 && k_attntiledpregqa2x4q_ && attn_gqa_ &&
+      head_dim_ == 256 && gqa_rep == 8 && n_head_ % n_kv_ == 0 && kv_type_ != 0) {
+    int rpb = attn_pre_rows_ > 4 ? 4 : attn_pre_rows_;
+    int rep = gqa_rep, nt = n_tokens;
+    void* pargsq[] = {&pq, &pKq, &pVq, &po, &pp, &nt, &nh, &nkv, &d, &ms, &rep, &kt};
+    cuda::launch(k_attntiledpregqa2x4q_, (n_tokens + rpb - 1) / rpb, n_kv_, 1, 64 * rpb, 1,
+                 1, 0, pargsq);
+    return;
+  }
   // 35B has n_head=16, n_kv=2 => rep=8, which the R=4 GQA prefill kernel below cannot
   // serve (it handles rep 1..4).  attn_tiled_pre_gqa2x4 puts two 4-head warps of the
   // same query row in one block: both walk the K/V stream in lockstep so each row is
