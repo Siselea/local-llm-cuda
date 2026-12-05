@@ -2486,6 +2486,13 @@ int run(Options& opts) {
   const double load_ms = ms_since(t_load0);
   std::printf("[serve] model ready: vocab=%d ctx=%d load=%.1f s\n", st.model->vocab(), st.ctx,
               load_ms / 1000.0);
+  if (st.model->prefill_stream_mode() != 0) {
+    const int planned = st.model->planned_gpu_moe_layers();
+    std::printf("[serve] prefill_stream: %s (min_tokens=%d, gpu_layers=%d)\n",
+                st.model->prefill_stream_mode() == 2 ? "on" : "auto",
+                st.model->prefill_stream_min_tokens(),
+                planned >= 0 ? planned : st.model->prefill_chunk());
+  }
   st.mtp_enabled = engine::config::get_bool("mtp") && st.model->mtp_available();
   // MTP is not bit-exact: its verify step runs a (k+1)-row batch forward whose numeric
   // path differs from single-token greedy decode (measured: identical for the first 147

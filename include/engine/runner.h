@@ -99,6 +99,11 @@ class DenseRunner {
   // snapshot/split positions to multiples of it so a cached prefill performs the
   // *same* chunk sequence as a full prefill (bit-exact logits).
   int prefill_chunk() const { return static_cast<int>(rows_); }
+  // Streaming prefill state (P/D split): resolved mode (0 off / 1 auto / 2 on), the auto
+  // threshold and the planned GPU expert layer count (for the serve startup banner).
+  int prefill_stream_mode() const { return prefill_stream_mode_; }
+  int prefill_stream_min_tokens() const { return prefill_stream_min_tokens_; }
+  int planned_gpu_moe_layers() const { return gpu_moe_layers_; }
   // Context length actually allocated (max_seq_).  With --ctx 0 / serve auto the
   // loader derives and clamps this from measured free VRAM, so the server reports
   // the real value instead of the requested 0.
@@ -615,7 +620,12 @@ class DenseRunner {
   bool prefill_graph_ = true;
 
   // ---- prefill expert streaming (prototype; ENGINE_PREFILL_STREAM_GPU=1) ----
-  bool prefill_stream_gpu_ = false;
+  int prefill_stream_mode_ = 1;          // 0 off / 1 auto / 2 on (config prefill_stream_gpu)
+  bool prefill_stream_gpu_ = false;      // mode != off (streaming code may be used)
+  int prefill_stream_min_tokens_ = 1500; // auto mode threshold
+  size_t prefill_stream_reserve_ = 0;    // bytes the auto placement keeps free
+  bool prefill_stream_reserve_active_ = false;  // placement actually split + reserved
+  int prefill_stream_planned_layers_ = -1;      // GPU expert layers after the reserve
   bool prefill_stream_active_ = false;
   void* prefill_stream_copy_ = nullptr;          // dedicated H2D copy stream
   // Dedicated compute stream: the legacy default stream implicitly synchronises with all
@@ -628,6 +638,10 @@ class DenseRunner {
   cuda::Event prefill_stream_done_ev_[2];        // compute-done events (per slot)
   bool prefill_stream_done_live_[2] = {false, false};
   cuda::Buffer prefill_stream_slab_[2][3];       // [slot][gate, up, down]
+  // Pinned host mirror of each slot: pageable uploads block the host for the whole copy
+  // (~75-97 ms/layer measured), which serialised the prefetch.  A pinned ring makes the
+  // H2D copy truly asynchronous (only a host memcpy remains), so it overlaps compute.
+  cuda::PinnedBuffer prefill_stream_host_[2][3];
   // per-CPU-layer slab sizes (the 35B mixes Q4_K and Q6_K expert layers, so the
   // per-expert slab is not the same for every layer); the buffers are sized to the max.
   std::vector<std::array<size_t, 3>> prefill_stream_layer_bytes_;
@@ -640,7 +654,7 @@ class DenseRunner {
   int prefill_stream_installed_k_ = -1;
   int prefill_stream_saved_cpu_begin_ = -1;
   int prefill_stream_layer_limit_ = -1;   // debug: stream only the first N CPU layers
-  void prefill_stream_activate();
+  bool prefill_stream_activate();
   void prefill_stream_deactivate();
   void prefill_stream_schedule_upload(int k);
   bool prefill_stream_begin_layer(int layer_ix);
@@ -719,6 +733,21 @@ class DenseRunner {
   cuda::Buffer xexp_w_, xexp_g_, xexp_u_, xexp_a_, xexp_d_;
   cuda::Buffer moe_gp_, moe_up_, moe_dp_;   // device pointer arrays (fused MoE)
   cuda::Buffer moe_gact_;                    // fused MoE activation buffer
+  // ---- grouped MoE prefill (kernels.h kMoeGrouped + cublas::gemm_f16_nt_grouped) ----
+  // Batches routed experts so one layer costs ~52 launches instead of ~1500.
+  void* k_moe_gather_f16_ = nullptr;
+  void* k_moe_dq_multi_[4] = {nullptr, nullptr, nullptr, nullptr};  // q4k/q5k/q6k/q8_0
+  cuda::Buffer mg_ax_f16_;      // gathered routed rows of the current batch (fp16)
+  cuda::Buffer mg_w_f16_;       // one batch's dequantised expert weight slab (fp16)
+  cuda::Buffer mg_gate_f32_;    // gate GEMM output rows (f32, contiguous per batch)
+  cuda::Buffer mg_up_f32_;
+  cuda::Buffer mg_act_f32_;
+  cuda::Buffer mg_act_f16_;
+  cuda::Buffer mg_down_f32_;
+  cuda::Buffer mg_src_[3];      // device pointer arrays (gate/up/down) for the multi dequant
+  void grouped_prefill_moe(int layer, int n_tokens, const std::vector<int>& exp_off,
+                           const int* d_idx_base, const float* d_w_base);
+  bool grouped_prefill_supported(const LayerW& L) const;
   cuda::Buffer slot_exp_, slot_tok_, slot_w_;  // device routing output
   bool route_slots_zeroed_ = false;             // routing slots are cleared once
   std::vector<cuda::Buffer> all_gp_, all_up_, all_dp_;  // per layer: ne pointers
