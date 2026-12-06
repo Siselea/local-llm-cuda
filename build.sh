@@ -7,12 +7,18 @@ cd "$(dirname "$0")"
 #   PY=/path/to/python bash build.sh
 PY="${PY:-${PYTHON:-python}}"
 CXX=("$PY" -m ziglang c++)
+# Portable CPU baseline: zig defaults to -mcpu=native, so a binary built on a
+# newer CI runner (AVX-512) dies with STATUS_ILLEGAL_INSTRUCTION (0xC000001D) on
+# consumer CPUs such as the Comet Lake i5-10400F.  Pin one explicit level for
+# every build (local and CI) so the shipped exe runs on Haswell (2013) and later;
+# x86_64_v3 keeps the AVX2/FMA/F16C paths this engine relies on.
+CPU_BASELINE=(-mcpu=x86_64_v3)
 
 mkdir -p build
 SRC="src/gguf.cpp src/st.cpp src/json_parse.cpp src/ir.cpp src/planner.cpp src/cuda.cpp src/cublas.cpp src/runner.cpp src/cpu_matvec.cpp src/qwen35.cpp src/config.cpp src/kernel_select.cpp src/tokenizer.cpp src/mtp.cpp src/sampler.cpp src/http_server.cpp src/model_scan.cpp src/serve.cpp"
 
 build() {
-  "${CXX[@]}" -std=c++17 -O2 -Wall -Iinclude $SRC "$1" -o "build/$2"
+  "${CXX[@]}" "${CPU_BASELINE[@]}" -std=c++17 -O2 -Wall -Iinclude $SRC "$1" -o "build/$2"
   echo "built build/$2"
 }
 
@@ -20,7 +26,7 @@ build() {
 # talks to engine.exe through `models --tsv` + the HTTP API, so it does not need
 # the engine sources / CUDA paths at all.
 build_gui() {
-  "${CXX[@]}" -std=c++17 -O2 -Wall -Iinclude -Wl,--subsystem,windows "$1" -o "build/$2" \
+  "${CXX[@]}" "${CPU_BASELINE[@]}" -std=c++17 -O2 -Wall -Iinclude -Wl,--subsystem,windows "$1" -o "build/$2" \
     -lwinhttp -ldwmapi -luxtheme -lgdi32 -luser32 -lshell32
   echo "built build/$2"
 }
