@@ -56,8 +56,27 @@ echo ===========================================================================
 echo  Models found by the engine scan
 echo ===========================================================================
 rem stderr is the localized "no model" hint; it is re-shown after chcp below
-"%ENGINE%" models 2>nul
-if errorlevel 1 goto nomodel
+set "MODELS_FILE=%TEMP%\engine-launcher-models-%RANDOM%-%RANDOM%.txt"
+"%ENGINE%" models > "%MODELS_FILE%" 2>nul
+if not "%ERRORLEVEL%"=="0" (
+  set "MODELS_RC=%ERRORLEVEL%"
+) else (
+  set "MODELS_RC=0"
+)
+set "NO_MODELS="
+for %%A in ("%MODELS_FILE%") do if %%~zA==0 set "NO_MODELS=1"
+findstr /c:"GGUF models (0" /c:"(none)" "%MODELS_FILE%" >nul 2>nul
+if not errorlevel 1 set "NO_MODELS=1"
+rem Negative exit codes (e.g. -1073741795 = 0xC000001D) must never fall through.
+if not "!MODELS_RC!"=="0" (
+  if "!MODELS_RC:~0,1!"=="-" goto models_failed
+  if /i "!MODELS_RC!"=="0xC000001D" goto models_failed
+  if defined NO_MODELS goto nomodel
+  goto models_failed
+)
+if defined NO_MODELS goto nomodel
+type "%MODELS_FILE%"
+del "%MODELS_FILE%" >nul 2>nul
 
 rem ---- 3) model selection (arguments first, prompts otherwise) --------------
 set "SEL=%~1"
@@ -94,8 +113,21 @@ if "!NUMONLY!"=="1" (
 set "RC=%ERRORLEVEL%"
 echo.
 echo Engine exited with code %RC%.
+if not "%RC%"=="0" (
+  if "!RC:~0,1!"=="-" (
+    echo [HINT] engine exited abnormally ^(negative exit code; likely CPU instruction-set mismatch / incompatible build^).
+    echo        Please download the latest fixed build. If it still fails, include the exit code
+    echo        above and launcher-engine.log in your report.
+  )
+  if /i "%RC%"=="0xC000001D" (
+    echo [HINT] engine exited abnormally ^(STATUS_ILLEGAL_INSTRUCTION / 0xC000001D^).
+    echo        Please download the latest fixed build; this exe contains instructions
+    echo        unsupported by this CPU.
+  )
+)
 pause
-exit /b %RC%
+if not "%RC%"=="0" exit /b 1
+exit /b 0
 
 rem ---- restart branch ------------------------------------------------------
 :restart
@@ -147,13 +179,26 @@ exit /b 1
 echo.
 goto pick
 
+:models_failed
+chcp 65001 >nul 2>nul
+del "%MODELS_FILE%" >nul 2>nul
+echo.
+echo [ERROR] engine.exe models failed with exit code !MODELS_RC!.
+echo         This usually means engine.exe cannot run on this CPU (for example
+echo         STATUS_ILLEGAL_INSTRUCTION / 0xC000001D) or the file is corrupted.
+echo         Please download the latest fixed build; do not continue with serve.
+echo.
+pause
+exit /b 1
+
 :nomodel
 chcp 65001 >nul 2>nul
-rem stdout suppressed: only the UTF-8 "where to put a .gguf" hint is re-printed
-"%ENGINE%" models 1>nul
+del "%MODELS_FILE%" >nul 2>nul
 echo.
-echo [ERROR] No .gguf model was found. See the search folders above.
-echo         Copy a model into one of them, or paste a full path at the prompt.
+echo [ERROR] No .gguf model was found by the engine scan.
+echo         Set MODEL_DIR (ENGINE_MODEL_DIR for engine.exe) to a folder with a
+echo         model, or copy a .gguf next to engine.exe / into the build folder;
+echo         then run this again.
 echo.
 pause
 exit /b 1
