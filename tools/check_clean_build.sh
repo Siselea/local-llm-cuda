@@ -43,6 +43,8 @@ if [ "$DIRTY" != "0" ]; then
   echo "       HEAD ($REF) only, local WIP is NOT included."
 fi
 if [ -z "$WT" ]; then WT="$ROOT/build/clean_build_check"; fi
+# Python executable used for the portability check.
+PYBIN="${PYBIN:-${PYTHON:-python}}"
 FAILED=()
 
 fail() { echo "[gate] FAIL: $*" >&2; FAILED+=("$*"); }
@@ -90,6 +92,25 @@ if ! bash build.sh > build_gate.log 2>&1; then
   tail -20 build_gate.log >&2
 else
   echo "[gate]   build.sh OK"
+fi
+
+# CPU-baseline gate (release incident 2025-12-06: a CI-native build shipped AVX-512
+# instructions and died with 0xC000001D on a Comet Lake i5-10400F).  Two independent
+# checks: build.sh must pin -mcpu, and the produced exe must not carry AVX-512.
+echo "[gate] 1b/6 CPU baseline (no AVX-512; x86-64-v3)"
+if ! grep -q -- "-mcpu=" build.sh; then
+  fail "build.sh must pin the CPU baseline (-mcpu=x86_64_v3); zig defaults to -mcpu=native"
+fi
+if [ -x build/engine.exe ] && [ -x build/launcher.exe ]; then
+  if ! "$PYBIN" tools/check_cpu_baseline.py build/engine.exe build/launcher.exe \
+        > cpu_baseline_gate.log 2>&1; then
+    fail "CPU baseline (see $WT/cpu_baseline_gate.log)"
+    tail -25 cpu_baseline_gate.log >&2
+  else
+    echo "[gate]   CPU baseline OK (no AVX-512; x86-64-v3 build)"
+  fi
+else
+  fail "CPU baseline: build/engine.exe or build/launcher.exe missing"
 fi
 
 # verify_serve's webui asset is a fetched build product, not a tracked file.
