@@ -66,6 +66,7 @@ build tests/test_matrix.cpp test_matrix.exe
 build tests/test_tokenizer.cpp test_tokenizer.exe
 build tools/det_probe.cpp det_probe.exe
 build tests/test_text_util.cpp test_text_util.exe
+build tests/test_prop_event.cpp test_prop_event.exe
 build tests/test_tokenizer_budget.cpp test_tokenizer_budget.exe
 build tests/test_sampler.cpp test_sampler.exe
 build tests/test_serve_guard.cpp test_serve_guard.exe
