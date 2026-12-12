@@ -31,6 +31,15 @@ build_gui() {
   echo "built build/$2"
 }
 
+# Optional single-target build:  bash build.sh test_ges_prototype.exe
+# compiles tests/test_ges_prototype.cpp into build/test_ges_prototype.exe only.
+if [[ $# -gt 0 ]]; then
+  T="$1"
+  T="${T%.exe}"
+  build "tests/${T}.cpp" "${T}.exe"
+  exit 0
+fi
+
 build src/main.cpp        engine.exe
 build_gui src/launcher.cpp launcher.exe
 build tests/test_cuda.cpp  test_cuda.exe
@@ -78,3 +87,4 @@ build tests/test_moe_offload.cpp test_moe_offload.exe
 build tests/test_prop_moe_router.cpp test_prop_moe_router.exe
 build tests/test_prop_prefill_stream.cpp test_prop_prefill_stream.exe
 build tests/test_norm_resolve.cpp test_norm_resolve.exe
+build tests/test_ges_prototype.cpp test_ges_prototype.exe
