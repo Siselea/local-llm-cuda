@@ -104,6 +104,11 @@ Windows 11，`ctx=4096`、KV `f32`、greedy decode；llama.cpp 基线为同机�
 - **逐层 CUDA Graph**（`layer_graph_auto`）、设备端路由、int8 dp4a GEMV、fp16 prefill GEMM。
 - **CPU 专家**：AVX2 量化 GEMV、多线程 expert 调度、CPU 占用实测与优先级处理。
 - **MTP 投机解码**：实验性，`--mtp`/配置开关，默认关闭。
+- **Q4_K_M 融合内核**：`q4km_decode` 默认开（decode GEMV，与既有内核逐位一致；本机 35B 部分卸载下
+  无可测增益）；`q4km_prefill`（融合 dequant+GEMM）默认关——2000-token prefill 比 cuBLAS 基线慢 25%。
+- **MoE 专家 offload 运行时**：实验性，默认关。两级 hot/warm 缓存 + 淘汰评分 + pinned staging +
+  异步拷贝；35B 全量注册需 13.8 GiB host staging，装载即 OOM，详见
+  [`docs/reports/T7-BENCHMARK.md`](docs/reports/T7-BENCHMARK.md)。
 
 ### 服务与界面
 
@@ -307,6 +312,7 @@ GitHub Actions（`.github/workflows/`）：
 - [`docs/BENCH-35B-VS-LLAMACPP.md`](docs/BENCH-35B-VS-LLAMACPP.md) — 35B 与 llama.cpp 的同条件 benchmark
 - [`rust-probe/README.md`](rust-probe/README.md) — Rust 可行性原型（不参与 `build.sh`）
 - [`docs/reports/INDEX.md`](docs/reports/INDEX.md) — **开发报告总索引**（性能/验证/根因分析）
+- [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（v0.1.14 起）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 构建/验证/代码风格/PR 要求
 - [`docs/images/`](docs/images/) — README 截图（已裁掉私有路径）
 - [`.github/workflows/`](.github/workflows) — GitHub Actions（build / release）
@@ -324,6 +330,7 @@ GitHub Actions（`.github/workflows/`）：
 - `CPU-OCCUPANCY-REPORT.md` — decode 期间 CPU 占用实测
 - `WEBUI-LAUNCHER-REPORT.md` — webui + Win32 launcher（全盘扫描/缓存/GUI 验收）
 - `SPEC-COMPLIANCE.md` — 规格逐条符合性
+- `T7-BENCHMARK.md` — 目标机型基准（Q4_K_M 内核 / 专家 offload 的 A/B 与模型判定）
 
 ---
 

@@ -51,6 +51,7 @@ build/bak/
 *.timeline.*
 tools/util_results*/
 tools/util_results_new/
+docs/sprint-12gb/
 tools/util_bin/
 tools/__pycache__/
 __pycache__/

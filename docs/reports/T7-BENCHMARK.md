@@ -17,9 +17,9 @@ t6 integration + this task's default flip). Deterministic reductions ON (engine 
 
 | model | file | verdict |
 |---|---|---|
-| Qwen4-35B-A3B Q4_K_M | `U:/AI/Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB, arch `qwen4exp`) | **NO-GO**: loader rejects — `missing tensor output_norm.weight (GGUF naming does not match blk.N.*)`. Arch `qwen4exp` is not implemented (supported families: llama-like dense, MLA deepseek2, hybrid SSM qwen35/qwen35moe). Metadata is valid; weights are not loadable. |
-| Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated Q4_K_M | `U:/AI/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-Q4_K_M.gguf` (21.8 GB, `qwen35moe`, 40 layers + MTP head excluded) | **GO** — only runnable target on this box |
-| gpt-oss-20b Q4_K_M | `U:/AI/gpt-oss-20b-Q4_K_M.gguf` | **NO-GO** (already known): expert tensors are MXFP4 (`blk.0.ffn_down_exps.weight` unsupported type id 39) |
+| Qwen4-35B-A3B Q4_K_M | `<models>/Qwen4-35B-A3B-Q4_K_M.gguf` (36.0 GB, arch `qwen4exp`) | **NO-GO**: loader rejects — `missing tensor output_norm.weight (GGUF naming does not match blk.N.*)`. Arch `qwen4exp` is not implemented (supported families: llama-like dense, MLA deepseek2, hybrid SSM qwen35/qwen35moe). Metadata is valid; weights are not loadable. |
+| Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated Q4_K_M | `<models>/Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-Q4_K_M.gguf` (21.8 GB, `qwen35moe`, 40 layers + MTP head excluded) | **GO** — only runnable target on this box |
+| gpt-oss-20b Q4_K_M | `<models>/gpt-oss-20b-Q4_K_M.gguf` | **NO-GO** (already known): expert tensors are MXFP4 (`blk.0.ffn_down_exps.weight` unsupported type id 39) |
 
 Placement on the runnable model (auto): weights 1,693 MiB fixed + MoE experts; VRAM keeps
 `gpu_moe_layers=9/40`, post-load used 7,250 MiB, free 5,038 MiB; remaining 31 layers run on

@@ -46,6 +46,7 @@
 | [WIN-PRIORITY-REPORT.md](WIN-PRIORITY-REPORT.md) | Windows 调度优先级 + auto-margin 换层 — 实测报告（WIN-PRIORITY） | Windows 进程/线程优先级实测报告（win_priority 的真实收益）。 |
 | [THREAD-AFFINITY-REPORT.md](THREAD-AFFINITY-REPORT.md) | 线程数 × SMT 成对绑核 — 实测报告（THREAD-AFFINITY） | 12 线程 SMT 成对绑核 vs 9 线程：CPU 专家层 +8–12%，及 8×2 配置扫描。 |
 | [MOE-GAP-REPORT.md](MOE-GAP-REPORT.md) | 35B MoE decode 与 llama.cpp 差距 — 取证报告（MOE-GAP） | 同模型同 GPU 层数下，llama.cpp 与自研引擎 decode 差距的逐层归因。 |
+| [T7-BENCHMARK.md](T7-BENCHMARK.md) | T7 — 目标机型基准与验证（2026-12-12） | 三目标判定：Qwen4-35B no-go（缺 `output_norm.weight`）、gpt-oss-20b no-go（MXFP4 专家）、Huihui-35B-A3B GO；decode q4km 无差异（44.63 vs 44.77 ms/token）、融合 prefill 慢 25%、`moe_offload` 全注册 13.8 GiB 装载 OOM。 |
 
 ## 已清理 / removed during repository cleanup
 
