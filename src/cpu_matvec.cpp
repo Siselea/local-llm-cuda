@@ -371,15 +371,6 @@ __attribute__((target("f16c"))) static inline float f16c_hdr1(const unsigned cha
   return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 }
 
-static inline __m256 q4k_fma8(__m256 acc, const unsigned char* q8, __m256 scale, __m256 bias,
-                              const float* x) {
-  // 8 packed nibbles -> 8 floats: scale*val - bias, then acc += that * x
-  const __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(q8));
-  __m256i v = _mm256_cvtepu8_epi32(raw);
-  v = _mm256_and_si256(v, _mm256_set1_epi32(0xF));
-  __m256 f = _mm256_fmsub_ps(scale, _mm256_cvtepi32_ps(v), bias);
-  return _mm256_fmadd_ps(f, _mm256_loadu_ps(x), acc);
-}
 
 static inline float hsum256(__m256 v) {
   __m128 lo = _mm256_castps256_ps128(v);

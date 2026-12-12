@@ -3,6 +3,30 @@
 从 v0.1.14 起在此记录面向使用者的变更。更早版本见 git tag（`v0.1.13` 及以前）与
 `docs/reports/INDEX.md` 中的报告。
 
+## 未发布
+
+### 新增
+
+- **属性测试 I11/I13**：`tests/test_prop_moe_router.cpp`（专家路由容量 + device/host top-k 一致性，
+  168 组 / 342 checks，种子 0x51D11）与 `tests/test_prop_prefill_stream.cpp`（分块 prefill 等价性，
+  f32/Q8_0/Q4_0 × 4 种切分，720 checks，种子 0x5EA11）。两者已接入 `build.sh`，默认种子与额外种子均绿。
+
+### 修复
+
+- **最终 norm 解析可诊断**：`DenseRunner::load_weights()` 不再硬编码 `output_norm.weight`，改用
+  `include/engine/norm_resolve.h`（候选序 + hidden 形状校验 + 全局 norm 兜底 + 歧义报告）。
+  真实 `qwen4exp` 文件仍会正确拒绝加载（其唯一全局 norm `output_hc_norm.weight` 是
+  8192 = 4×hidden 的超连接 norm，形状校验拦下，绑定它只会产生垃圾 logits），但错误消息会列出
+  全部 90 个 `*norm*` 张量及元素数。新增 `tests/test_norm_resolve.cpp`（9/9）。缺口清单见
+  `docs/design/qwen4exp-loader-gaps.md`（超连接 / PLE 20.5 GB / indexer / 融合张量切分四类，均非改名可解）。
+
+### 实测补充（t9 之后的真实模型 A/B）
+
+- `moe_offload=1` 在 Huihui-35B Q4_K_M（21.8 GB，ctx 2048）上端到端实测：惰性注册 10,240 源仅占
+  7.8 MiB pinned staging，可正常装载；但 prefill 782 → **32,599 ms**、decode 45.35 → **1,372 ms/token**，
+  约 **30x 回退**（每 token ~248 个 CPU 专家的同步文件读）。默认值继续为 false。
+  详见 `docs/reports/T7-BENCHMARK.md` §3.4。
+
 ## v0.1.14 — 2026-12-12
 
 ### 新增

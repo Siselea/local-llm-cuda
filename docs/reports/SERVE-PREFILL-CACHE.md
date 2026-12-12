@@ -262,7 +262,7 @@ v0.1.4 只提交接线：**保持 stock 默认 `head_topk_max=8`**，此时典�
 k=64 的正确性已验证（10.2），但性能和采样质量 A/B 后才会在 v0.1.5 把默认提到 64。
 
 ### 10.2 正确性验证（独立于 serve）
-`build/validate_topk_candidates.cpp`（提交版在 `tools/`）：prefill →
+`build/validate_topk_candidates.cpp`（提交版在 `tools/archive/`）：prefill →
 `prefix_state_save(0)` → device `forward_topk_candidates(k)` → `restore(0)` → 整行
 `forward()` → 对比 k=1/5/8/64/128；另做"两次 prefill+decode from state0"的确定性检查。
 

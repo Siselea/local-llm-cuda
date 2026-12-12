@@ -95,7 +95,6 @@ std::wstring wfmt(const wchar_t* fmt, ...) {
 }
 
 std::wstring wnum(long long v) { return wfmt(L"%lld", v); }
-std::wstring wnum_u(uint64_t v) { return wfmt(L"%llu", static_cast<unsigned long long>(v)); }
 
 // Human readable size.  The UI says GB/MB (1024-based) because that is what
 // users compare against the Windows task manager / nvidia-smi numbers.
@@ -107,7 +106,6 @@ std::wstring fmt_size(uint64_t bytes) {
   return wfmt(L"%.0f B", b);
 }
 
-std::wstring fmt_gib2(double gib) { return wfmt(L"%.2f GB", gib); }
 
 std::wstring trim(const std::wstring& s) {
   size_t a = 0, b = s.size();
@@ -626,13 +624,7 @@ void fill_rect(HDC dc, const RECT& r, COLORREF c) {
   DeleteObject(br);
 }
 
-void fill_rect_bg(HDC dc, const RECT& r, HBRUSH br) { FillRect(dc, &r, br); }
 
-void frame_rect(HDC dc, const RECT& r, COLORREF c) {
-  HBRUSH br = CreateSolidBrush(c);
-  FrameRect(dc, &r, br);
-  DeleteObject(br);
-}
 
 void rounded_fill(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
   HBRUSH br = CreateSolidBrush(fill);
@@ -665,30 +657,7 @@ void draw_text(HDC dc, const std::wstring& text, const RECT& r, UINT flags, COLO
   SelectObject(dc, old_font);
 }
 
-std::wstring ellipsize(HDC dc, const std::wstring& text, int width, HFONT font) {
-  const HGDIOBJ old_font = SelectObject(dc, font);
-  SIZE sz{};
-  GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &sz);
-  SelectObject(dc, old_font);
-  if (sz.cx <= width || text.empty()) return text;
-  std::wstring s = text;
-  while (!s.empty()) {
-    s.pop_back();
-    const HGDIOBJ f2 = SelectObject(dc, font);
-    GetTextExtentPoint32W(dc, (s + L"…").c_str(), static_cast<int>(s.size() + 1), &sz);
-    SelectObject(dc, f2);
-    if (sz.cx <= width) return s + L"…";
-  }
-  return L"…";
-}
 
-int text_width(HDC dc, const std::wstring& text, HFONT font) {
-  const HGDIOBJ old_font = SelectObject(dc, font);
-  SIZE sz{};
-  GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &sz);
-  SelectObject(dc, old_font);
-  return sz.cx;
-}
 
 // ---------------------------------------------------------------------------
 // Label colour roles (WM_CTLCOLORSTATIC)
@@ -1052,15 +1021,6 @@ long long opt_int(const std::string& key, long long fallback) {
   return v;
 }
 
-double opt_double(const std::string& key, double fallback) {
-  const auto it = g_opt_state.find(key);
-  if (it == g_opt_state.end()) return fallback;
-  wchar_t* end = nullptr;
-  const std::wstring w = widen(it->second.text);
-  const double v = wcstod(w.c_str(), &end);
-  if (end == w.c_str()) return fallback;
-  return v;
-}
 
 bool opt_bool(const std::string& key, bool fallback) {
   const auto it = g_opt_state.find(key);
@@ -1072,10 +1032,6 @@ bool opt_bool(const std::string& key, bool fallback) {
   return fallback;
 }
 
-bool opt_dirty(const std::string& key) {
-  const auto it = g_opt_state.find(key);
-  return it != g_opt_state.end() && it->second.dirty;
-}
 
 // ---------------------------------------------------------------------------
 // Discovered models (`engine.exe models --json`) and per-model metadata
@@ -2103,7 +2059,6 @@ const std::vector<std::wstring>* enum_values_for(const std::string& key) {
 // ---------------------------------------------------------------------------
 // Advanced panel: one control per option of the engine schema
 // ---------------------------------------------------------------------------
-bool is_curated_key_pub(const std::string& key) { return is_curated_key(key); }
 
 void create_advanced_controls() {
   for (size_t i = 0; i < g_opts.size(); ++i) {
@@ -2154,19 +2109,6 @@ bool adv_matches(const OptDef& od, const std::wstring& filter_lower) {
 }
 
 // Update the `visible` flag of every advanced cell from the search box.
-int update_adv_visibility() {
-  const std::wstring filter = lower_w(trim(g_ui.adv_filter));
-  int shown = 0;
-  for (auto& cell : g_adv_cells) {
-    if (!cell.created) continue;
-    const OptDef& od = g_opts[static_cast<size_t>(cell.opt_index)];
-    const bool match = adv_matches(od, filter);
-    if (cell.label != nullptr) ShowWindow(cell.label, match ? SW_SHOW : SW_HIDE);
-    if (cell.ctrl != nullptr) ShowWindow(cell.ctrl, match ? SW_SHOW : SW_HIDE);
-    if (match) ++shown;
-  }
-  return shown;
-}
 
 // ---------------------------------------------------------------------------
 // Model metadata loading (`engine.exe info --json`)

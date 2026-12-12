@@ -1,5 +1,7 @@
 # tools — 验证与对拍脚本
 
+> `archive/` 下为一次性手工工具（6 个 `.cpp` + `q6k_dp4a_kernels.h`），不参与构建，仅作历史参考。
+
 所有脚本都在仓库根目录下执行（`python tools/xxx.py`）。Python 解释器默认
 `python`（`verify.sh` 里可用 `PY=` 覆盖）。
 
@@ -17,7 +19,7 @@
 | `q51_check.py` | 校验 Q5_1 的设备端点积公式与 llama.cpp dequant 是否一致 |
 | `bench_cpu_matvec.cpp` | CPU 量化 GEMV 微基准（`ziglang c++ -O2 -mavx2 -mfma -Iinclude tools/bench_cpu_matvec.cpp src/cpu_matvec.cpp -o build/bench_cpu_matvec.exe`）。注意：单副本矩阵（2.4 MB）落在 L3 里，量到的是 cache 带宽，不是 DRAM |
 | `bench_cpu_layer.cpp` | **CPU 专家层基准**（SPEC §29）：24 个独立副本 × 16.3 MB 轮转，一个副本远大于 12 MB L3，因此量的是 DRAM。`layer` 测整个 `cpu::moe_forward_mt`，`matvec` 测单矩阵，`read` 测同字节纯读上限（线程数可调，用于判断是否触及 DRAM 天花板）。构建：`ziglang c++ -std=c++17 -O2 -Iinclude tools/bench_cpu_layer.cpp src/cpu_matvec.cpp src/config.cpp -o build/bench_cpu_layer.exe` |
-| `validate_topk_candidates.cpp` | **device top-k 候选验证**（2026-11-21）：对 9B/0.5B/Coder(MLA) 做 prefill → `prefix_state_save(0)` → 设备候选 k=1/5/8/64/128 → `restore(0)` → 整行参考对比（ids/顺序 + 值差 ≤2e-3；9B hybrid 的 logits 调用间噪声 ~1e-3，0.5B/Coder 为 0）。构建命令见文件头 |
+| `archive/validate_topk_candidates.cpp` | **device top-k 候选验证**（2026-11-21）：对 9B/0.5B/Coder(MLA) 做 prefill → `prefix_state_save(0)` → 设备候选 k=1/5/8/64/128 → `restore(0)` → 整行参考对比（ids/顺序 + 值差 ≤2e-3；9B hybrid 的 logits 调用间噪声 ~1e-3，0.5B/Coder 为 0）。构建命令见文件头 |
 | `check_clean_build.sh` | **发布闸门**（2026-11-22）：在临时 worktree 里从**已提交 HEAD** 跑 build.sh + 五套（可选 `--quick` 只跑 build+verify），全绿才返回 0；用途：打 release tag 前证明"这个 commit 自己就能构建/通过"（防漏提交头文件、防依赖他人未提交 WIP 的假绿） |
 | `serve_stop_e2e.py` | **真实浏览器 stop+thinking e2e**（2026-11-22）：打开 webui 页面（可复用已启动的 headless Edge CDP）→ 真实输入一轮 → 页面内 `fetch('/v1/chat/completions',{stop,thinking})` 消费 SSE → 断言 `</think>` 存在、其后 content 非空、stop 不出现；截图 + result.json |
 | `serve_edge_cases.py` | **serve 边缘用例**（2026-11-22）：坏请求 400、max_tokens 边界、stop（含 thinking+stop）、completions 一致性、断连、编辑历史、并发、slowloris、keep-alive、tokenize 往返、seeded 复现；输出 `build/logs/serve_edge_cases.json` |
@@ -178,7 +180,7 @@ bash tools/run_class_gpu_probe.sh
 | `ab_cpu.sh` | CPU host GEMV 的 A/B：两个 `bench_cpu_layer` 构建交错跑同一形状，报 **min 与 median**（本机噪声下 min 更稳） |
 | `dbg_i8.cpp` | int8 行内核最小复现/数值对拍：`#include "../src/cpu_matvec.cpp"` 直接调匿名命名空间里的 kernel，逐行对 fp64 反量化参照，打印每个 XQ8 块的 d1/d2/sx32 |
 | `dbg_i8_alu.cpp` | 行内核的**纯 ALU** 吞吐（同一行反复 dot，L1 热）：分离"指令受限 vs 带宽受限"，是"Q4_K int8 反而慢、Q6_K int8 快 1.31×"的判据 |
-| `dbg_i8b.cpp` | Q4_K int8 的 256 值单块手工复算（打印每个 sub-block 的 int32 部分和 vs fp64 参照），定位 sub-block 索引 bug 用 |
+| `archive/dbg_i8b.cpp` | Q4_K int8 的 256 值单块手工复算（打印每个 sub-block 的 int32 部分和 vs fp64 参照），定位 sub-block 索引 bug 用 |
 | `ab_int8.sh` | 35B CPU int8 的**同二进制**端到端 A/B（只切 `ENGINE_CPU_INT8=0/1`，所以隔离的正是 int8 路径）：交错 N 次，同时抓 `[cpuexec]` 单层 host matvec、`[moeph]` 相位 A/B、topk 与 decode 中位。`BIN=` 可指定二进制 |
 | `ab_int8_cpu.sh` | 纯 CPU 的 int8 A/B：`bench_cpu_layer` 的 layer 模式（24 副本轮转）交错跑 `ENGINE_CPU_INT8=0/1`，报 min/中位/配对差。**不需要 GPU**，是默认开关的判据来源 |
 | `dbg_topo.cpp` | 打印 `physical_cores()` 与 `hardware_concurrency()`（验证 CPU 线程池的"按物理核推导"）：本机 6 核 / 12 逻辑 → 9 线程 |
@@ -194,9 +196,9 @@ bash tools/run_class_gpu_probe.sh
 
 | 类别 | 文件 | 用途 |
 |---|---|---|
-| CPU 内核数值/ALU 诊断 | `dbg_i8.cpp`, `dbg_i8_alu.cpp`, `dbg_i8b.cpp`, `dbg_topo.cpp` | int8 行内核逐块复算、纯 ALU vs 带宽、Q4_K 索引 bug 定位、物理核数打印 |
+| CPU 内核数值/ALU 诊断 | `dbg_i8.cpp`, `dbg_i8_alu.cpp`, `archive/dbg_i8b.cpp`, `dbg_topo.cpp` | int8 行内核逐块复算、纯 ALU vs 带宽、Q4_K 索引 bug 定位、物理核数打印 |
 | MoE/MLA/qwen35 逐层探针 | `q35_*_probe.py`, `q35_full_probe.py`, `q35_state_probe.py`, `q35_variants.py`, `q35moe_attn_probe.py`, `ds2_*_probe.py`, `ds2_full_probe.py`, `mla_*_probe.py` | 与 numpy/torch 官方实现逐层对拍、定位 SSM/MLA/MoE 语义差 |
-| 利用/带宽探针 | `cpu_probe.py`, `cpu_watch.py`, `cpu_watch_trigger.py`, `measure_utilization.cpp`, `utilization_report.py`, `bench_cpu_layer.cpp`, `bench_cpu_matvec.cpp`, `bench_gd.cpp`, `bench_gemv_hbm.cpp`, `bench_q6k_dp4a.cpp`, `bench_rp.cpp` | GPU/CPU 利用率、CPU 专家 DRAM 带宽、内核微基准（历史报告用） |
+| 利用/带宽探针 | `cpu_probe.py`, `cpu_watch.py`, `cpu_watch_trigger.py`, `measure_utilization.cpp`, `utilization_report.py`, `bench_cpu_layer.cpp`, `bench_cpu_matvec.cpp`, `bench_gd.cpp`, `bench_gemv_hbm.cpp`, `archive/bench_q6k_dp4a.cpp`, `bench_rp.cpp` | GPU/CPU 利用率、CPU 专家 DRAM 带宽、内核微基准（历史报告用） |
 | MTP/布局实验 | `mtp_probe.cpp`, `probe_blas.cpp`, `layout_sweep.py`, `q51_check.py`, `q35_torch_*.py` | MTP 头布局、BLAS 行为、MLA 布局扫描、Q5_1 反量化对拍 |
 | 一次性 A/B/复现脚本 | `ab35*.sh`, `b35.sh`, `ab_*.sh`, `bench_*.sh`, `prof9b*.sh`, `prof35b*.sh`, `run_utilization_*.sh`, `mtp_base_35b.sh`, `numcheck.sh`, `margin35.sh`, `pf_final_measure.sh`, `repro_qwen35_prefill.sh`, `final_table.sh`, `serve_35b_e2e.sh`, `serve_longctx_check.sh` | 具体报告里的 A/B、复现、端到端数字；多数需要本机模型/GPU，不适合 CI |
 | 采样/夹具辅助 | `make_bad_models.py`, `make_quant_fixture.py`, `make_gemv_fixture.py`, `make_gguf_ref.py`, `check_output_quality.py`, `diff_ir.py`, `diff_plan.py`, `oracle_compare.py`, `serve_webui_probe.py`, `webui_e2e.py`, `serve_drift_probe.py`, `serve_prefix_cache_check.py` | 验证/诊断辅助（部分被 `verify_serve.sh` 调用，保留在原位） |

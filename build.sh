@@ -75,3 +75,6 @@ build tests/test_fp16.cpp     test_fp16.exe
 build tests/test_loader_bounds.cpp test_loader_bounds.exe
 build tests/test_gguf_moe_offload.cpp test_gguf_moe_offload.exe
 build tests/test_moe_offload.cpp test_moe_offload.exe
+build tests/test_prop_moe_router.cpp test_prop_moe_router.exe
+build tests/test_prop_prefill_stream.cpp test_prop_prefill_stream.exe
+build tests/test_norm_resolve.cpp test_norm_resolve.exe

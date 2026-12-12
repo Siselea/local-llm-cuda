@@ -313,6 +313,9 @@ GitHub Actions（`.github/workflows/`）：
 - [`docs/moe_offload_design.md`](docs/moe_offload_design.md) — MoE 专家 offload 设计（两级缓存、淘汰评分、异步拷贝、预取）
 - [`docs/moe_offload_architecture_summary.md`](docs/moe_offload_architecture_summary.md) — 同一功能的代码地图、API 契约与接线状态
 - [`rust-probe/README.md`](rust-probe/README.md) — Rust 可行性原型（不参与 `build.sh`）
+- [`docs/design/qwen4exp-loader-gaps.md`](docs/design/qwen4exp-loader-gaps.md) — qwen4exp（Qwen4-35B-A3B）加载缺口实测：final norm 解析契约、超连接/PLE/indexer/融合张量四类真实缺口
+- [`docs/DEAD-CODE-INVENTORY.md`](docs/DEAD-CODE-INVENTORY.md) — 死代码/冗余逐项证据与可删上限（可验证仅 ~1.1K 行，82% 是开发工具）
+- [`docs/PROPERTY-TEST-BACKLOG.md`](docs/PROPERTY-TEST-BACKLOG.md) — 不变量 I1–I16 与 bug→属性测试缺口矩阵（I11/I12/I13 已落地）
 - [`docs/reports/INDEX.md`](docs/reports/INDEX.md) — **开发报告总索引**（性能/验证/根因分析）
 - [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（v0.1.14 起）
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — 构建/验证/代码风格/PR 要求

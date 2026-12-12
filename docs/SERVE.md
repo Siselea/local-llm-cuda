@@ -338,7 +338,7 @@ llama.cpp webui 默认发 `max_tokens:-1`。以前按 ctx 上限（4096）生成
 设备头不可用）**自动回退整行路径**。`/props.sampling.device_candidates` 暴露
 `{enabled,k,scope}`。正确性判据：候选 id/顺序与 host 参考完全一致、值差 ≤ 解码路径本身的
 调用间数值噪声（实测 host-vs-host max|diff| ~7.6e-4，split-k/atomics 求和顺序）；
-独立验证 `build/validate_topk_candidates.cpp`（先 prefill、save/restore SSM、再 device vs
+独立验证 `build/validate_topk_candidates.cpp`（源码 `tools/archive/validate_topk_candidates.cpp`；先 prefill、save/restore SSM、再 device vs
 full-row 对比，不依赖 serve）。
 
 **webui 实际参数（证据）**：bundle 里请求体默认

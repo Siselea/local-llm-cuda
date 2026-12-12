@@ -64,7 +64,7 @@
 | `docs/CONFIG.md` | 上述 9 键的说明（含实测数与代价） | §3.3 表 |
 | `tools/pf_gen.cpp` | prefill-only + kprof 复位探针（不在 `build.sh` 里） | 新文件 |
 | `tools/probe_gd_parity.cpp` | 三个 gd_delta 内核**逐位对拍**单测（两 kh_mode × 多 T × chunked 状态续传） | 新文件 |
-| `tools/probe_prim.cpp`/`probe_mma.cpp`/`probe_blas.cpp`/`probe_i8big.cpp` | 本卡原语微基准（dp4a/mma/cuBLAS f32/f16/int8/带宽） | 新文件 |
+| `tools/probe_prim.cpp`/`probe_blas.cpp`（`archive/probe_mma.cpp`、`archive/probe_i8big.cpp`） | 本卡原语微基准（dp4a/mma/cuBLAS f32/f16/int8/带宽） | 新文件 |
 | `tools/pf_ab.sh`、`tools/pf_verify_all.sh` | 交错 A/B 取 min 脚本、三套验证重试脚本 | 新文件 |
 
 **未改**：`build.sh`、任何既有内核的数学（Q5_K/Q6_K dp4a 未动）、`ir.cpp/gguf.cpp` 解析、MLA 路径、`src/main.cpp`、HTTP 服务。

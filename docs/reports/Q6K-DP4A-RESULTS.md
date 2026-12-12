@@ -5,7 +5,7 @@ Q6_K 占 2503 MB/token（≈39% 的权重流量）。本次给 Q6_K 做了同样
 
 ## 结果
 
-### 孤立带宽（`tools/bench_q6k_dp4a.exe`，HBM 规模，L2 规避：多副本轮转 + 中位）
+### 孤立带宽（`tools/archive/bench_q6k_dp4a.exe`，HBM 规模，L2 规避：多副本轮转 + 中位）
 
 注意旧引擎的选核：`n_out ≥ 32768` 走 `gemv_q6k_x4`（4 行/warp），其余走 1 行/warp
 的 `gemv_q6k`，所以 lm_head 的"旧"要按 x4 记（这也和任务书里 5.45 ms 的数字对得上）。

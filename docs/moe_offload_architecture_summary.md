@@ -104,7 +104,7 @@ warm 条目被 `acquire` 命中 `promote_after` 次晋升 hot。
 | planner `OffloadBudget`/`OffloadPlan` + `--plan` 输出 | 完成（t6） |
 | forward 消费（CPU 专家走上 offload） | 完成（t9）：`runner.cpp` `offload_expert()` 重放 GPU 专家序列；失败降级 host |
 | 惰性源（文件 + 共享 pinned 池） | 完成（t9）：池槽 `max(2, prefetch_depth+2)`，`acquire` 时读文件，`release` 只放引用 |
-| 端到端 A/B（decode 吞吐、命中率） | **仍待**：t9 只在 tiny Q8_0 fixture 验证正确性，未在 21.8 GB 模型上重跑（t7 因 OOM 未能评估） |
+| 端到端 A/B（decode 吞吐、命中率） | 已测（2026-12-12，Huihui-35B 21.8 GB）：decode 45.35 → **1,372 ms/token**、prefill 782 → **32,599 ms**，约 30x 回退；默认值维持 false，见 `reports/T7-BENCHMARK.md` §3.4 |
 
 ## 7. 测试
 
@@ -124,8 +124,8 @@ warm 条目被 `acquire` 命中 `promote_after` 次晋升 hot。
 
 ## 8. 已知缺口
 
-1. **默认仍关闭**：装载 OOM 已由惰性源消除，但 decode 收益/开销在 21.8 GB 模型上**未测**，
-   转正前必须先跑真实 A/B（`acquire_misses`、`bytes_h2d`、`staging_reuses`）。
+1. **默认仍关闭**：装载 OOM 已由惰性源消除，但真实 A/B 是 **30x 回退**（§6 末行）。转正的前提不是调预算，
+   而是批量化 staging + 整 token 级异步预读 + mmap/page cache：当前实现每 token 同步读 ~471 MB。
 2. **真实模型未验证 fast path**：t9 的端到端证据来自 tiny Q8_0 fixture；35B 上 mixed placement 是否
    如预期全部命中 GPU 序列，取决于该模型有密集量化张量（有 dequant scratch）。
 3. `observe()` 在 device-router 路径缺少现成的 int ids（host router 路径有）。

@@ -88,11 +88,19 @@ serve_rst_shutdown_probe.py、test_json_utf8.cpp、test_json_strict.cpp、test_j
 来源：e9a041e、check_tok_edges.py。防线：tools/check_tok_edges.py、tests/test_json_utf8.cpp。
 缺口：无（已属性化程度较高）。
 
-### I11 >256 专家路由
-陈述：expert_count ≤ 256 走 device router（动态 smem ≤ 4096）；> 256 走 host 路由回退；
-两路径对同一 logits 必须选出同一 top-k 集合（集合相等，顺序按权重降序）。
-来源：5ead6ef、6267417、记忆 large-experts。
-防线：test_moe_grouped.cpp? 缺口：host/device 两路径一致性属性测试（随机路由矩阵对拍）。
+### I11 专家路由容量与一致性
+陈述（6267417 之后）：
+1. expert_count 1..4096 一律走 device router（动态 smem 上限 4096），>4096 与 0 被拒；
+   ">256 走 host 回退"是已废弃的旧契约，测试若按旧契约写会在 257 组失败。
+2. 对同一 logits，device 路由内核与浮点行为等价的 host 参考必须选出同一 top-k
+   （集合、顺序、权重、归一化和一致）。
+来源：5ead6ef、6267417。
+防线：`tests/test_prop_moe_router.cpp`（已写，种子驱动，`build.sh` 已接线）：
+168 组 ne∈{1,8,255,256,257,512,1024} × topk{1,4,8} × sigmoid/norm × n_tokens{1,8} 对拍
+真实 `moe_route` 内核（`include/engine/kernels.h:2257-2302`，NVRTC 前缀 = `kQuantCommon`+`kMoeFused`）；
+342 checks，种子 0x51D11；另 1 与 0xDEADBEEF 也绿。`runner::device_route_supported` 的 4096/4097 边界已断言。
+未覆盖：>4096 的 host 路由**执行**（只断言谓词）、n_tokens>8（`src/runner.cpp:4474-4475` 的 gate）、
+Q4_K/Q5_K 真实专家上的已知数值差（`src/runner.cpp:4457-4460`）。
 
 ### I12 cuda::Event 懒创建
 陈述：任何 cuda::Event 成员可在 cuda::init() 之前构造；首次使用时懒创建；
@@ -104,8 +112,12 @@ init 后所有 Event 可用且不重复创建。
 陈述：对任意分块切分 {c_i}，streaming prefill 产出的 KV/状态/后续 token 与整体 prefill
 逐 token 一致（4096 token 实测 10.46× 且 token identical）。
 来源：ced293c（预取游标 bug）、6518145、PD-SPLIT gate。
-防线：gen_regression 含 4096 streaming？缺口：属性测试——随机分块切分 × 随机 prompt，
-断言与单体 prefill 逐 token 一致 + KV 逐字节一致。
+防线：`tests/test_prop_prefill_stream.cpp`（已写，种子驱动，`build.sh` 已接线）：组件级等价证明——
+f32 rep=8/4/1、Q8_0/Q4_0 rep=8 × T∈{1,2,7,19,37,64} × 切分{整块, 均匀, 1+rest, 随机}，
+K/V 缓存逐字节相等、每块注意力与整段一致，720 checks，种子 0x5EA11（另 1 与 0x12345678 也绿）；
+输出先 NaN 毒化 + 反空洞断言（毒化区必须被真实写入），并有"故意改坏 pstart 必然失败"的负控制。
+未覆盖：runner 级 4096-token 真模型 A/B（需装载模型）、kv_type=3 f16、rep 非 1/4/8、
+`DenseRunner` rows_ 分块循环。
 
 ### I14 放置决策收敛与 pyref 平价
 陈述：auto 档放置计划对同一（显存,内存,模型）输入是确定函数；与 pyref/cli.py 18 字段逐字段一致；

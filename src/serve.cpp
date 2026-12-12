@@ -143,19 +143,7 @@ std::vector<std::string> parse_stop(const jsonp::Value& body) {
   return stops;
 }
 
-double num_or(const jsonp::Value& body, const char* key, double fallback) {
-  const jsonp::Value* v = body.find(key);
-  if (!v) return fallback;
-  if (v->is_number()) return v->num;
-  return fallback;
-}
 
-int int_or(const jsonp::Value& body, const char* key, int fallback) {
-  const jsonp::Value* v = body.find(key);
-  if (!v) return fallback;
-  if (v->is_number()) return static_cast<int>(v->num);
-  return fallback;
-}
 
 bool bool_or(const jsonp::Value& body, const char* key, bool fallback) {
   const jsonp::Value* v = body.find(key);

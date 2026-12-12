@@ -68,13 +68,41 @@ the only runnable 35B target unloadable on a 32 GB host. **Default flipped to `f
 `src/config.cpp` and `docs/CONFIG.md` §3.2.2.** Enabling it again requires the lazy-registration
 follow-up.
 
+
+### 3.4 Post-t9 A/B on the real 21.8 GB model (offload ON vs OFF)
+
+Lazy registration removed the load-time OOM, so the runtime can finally be measured end to end.
+Cell runner: `engine/build/t10_offload_ab.sh`; Huihui-35B Q4_K_M, ctx 2048, 16-token prompt,
+n=96, `q4km_decode` on, one fresh load per cell.
+
+| variant | wall | placement | prefill | decode |
+|---|---|---|---|---|
+| off (default) | 164 s | gpu_moe_layers=8/40 | 782.0 ms | **45.35 ms/token = 22 tok/s** |
+| on (`ENGINE_MOE_OFFLOAD=1`) | 320 s | gpu_moe_layers=8/40 + 10,240 lazy sources (18,600.0 MiB) | **32,599.4 ms** | **1,372.13 ms/token = 1 tok/s** |
+
+Registration itself is now cheap (`4 slots x 1.9 MiB = 7.8 MiB` pinned staging, hot=384 MiB,
+warm=192 MiB, prefetch_depth=2), and the runtime reports
+`serving CPU-placed experts from lazily staged file sources (first: layer 9 expert 2)`. But the
+measurement is a **~30x regression** (prefill 42x, decode 30x).
+
+Cause: with 32 of 40 layers CPU-placed, a token touches ~248 experts, each a synchronous
+`std::ifstream` read of ~1.9 MiB into the shared 4-slot pool (≈471 MB of file reads per token)
+followed by tiny per-expert gather/matmul kernels; the hot/warm cache cannot absorb a 18.6 GB
+working set, so almost every access is a cold miss. The path is functionally correct (identical
+output on the tiny fixture) but not viable at this scale.
+
+**Verdict: keep `moe_offload=false` by default.** Turning it on needs batched multi-expert
+staging, asynchronous read-ahead across the whole next token, and an mmap/page-cache strategy —
+not a budget tweak.
+
 ## 4. Conclusions
 
 1. **Baseline for Huihui-35B-A3B Q4_K_M on this box**: prefill ≈ 157 tok/s (2k prompt), decode
    ≈ 22 tok/s short-context (both with offload off).
 2. `q4km_decode` stays ON: parity-safe, no measurable change in CPU-offload regime.
 3. `q4km_prefill` stays OFF: fused GEMM is 25% slower in the real prefill path.
-4. `moe_offload` default flipped OFF: eager registration OOMs at 13.8 GiB pinned staging.
+4. `moe_offload` default flipped OFF: eager registration OOMed at 13.8 GiB pinned staging; after
+   lazy registration (t9) it loads but is ~30x slower end to end (§3.4), so the default stays off.
 5. Qwen4-35B-A3B cannot be used as a target until the `qwen4exp` architecture (tensor naming)
    is supported; gpt-oss-20b remains a no-go (MXFP4).
 6. The sprint's 100× goal is not supported by these measurements; the honest levers remain the
@@ -82,7 +110,8 @@ follow-up.
 
 ## 5. Follow-ups
 
-- Lazy expert registration (gates any default-on offload).
+- Batched async expert staging (gates any default-on offload; see §3.4).
+- Lazy expert registration — done in t9.
 - GPU-resident A/B for `q4km_decode` (smaller MoE model or forced all-GPU) to reproduce t4's 1.32×.
 - `qwen4exp` loader support (final-norm tensor naming).
 - Re-run this matrix after each of the above lands; the cell runner lives at

@@ -22,6 +22,7 @@
 #include "engine/kernels.h"
 #include "engine/q4km_kernels.h"
 #include "engine/moe_offload.h"
+#include "engine/norm_resolve.h"
 #include "engine/st.h"
 
 
@@ -2210,15 +2211,42 @@ void DenseRunner::load_weights() {
   tied_head_ = !has(head_name);
   embed_lazy_f32_ = container_ == Container::Gguf;
   if (tied_head_) lm_head_host_ = embed_host_;
+  // Final (output) RMSNorm: resolve by candidate name with a hidden-size shape
+  // check instead of a single hard-coded spelling.  A wrong final norm is a
+  // silent quality bug, so only a tensor that really exists AND has `hidden`
+  // elements is accepted; a differently-shaped norm (qwen4exp's
+  // `output_hc_norm.weight` is the hyper-connection state norm, 4*hidden) is
+  // rejected with a message that lists the *norm* tensors actually present.
+  std::vector<engine::norm_resolve::Candidate> norm_candidates;
+  if (gguf) {
+    auto g = std::static_pointer_cast<gguf::Model>(gguf_);
+    norm_candidates.reserve(g->tensors.size());
+    for (const auto& t : g->tensors)
+      norm_candidates.push_back(engine::norm_resolve::Candidate{t.name, t.n_elements});
+  } else {
+    auto shards = std::static_pointer_cast<st::Shards>(shards_);
+    norm_candidates.reserve(shards->tensors.size());
+    for (const auto& kv : shards->tensors)
+      norm_candidates.push_back(engine::norm_resolve::Candidate{
+          kv.second.name.empty() ? kv.first : kv.second.name, kv.second.n_elements()});
+  }
+  const engine::norm_resolve::Resolution fnorm = engine::norm_resolve::resolve_final_norm(
+      norm_candidates, static_cast<uint64_t>(hidden_), gguf);
+  for (const auto& note : fnorm.notes)
+    std::fprintf(stderr, "[load] final norm candidate: %s\n", note.c_str());
+  if (!fnorm.found) throw std::runtime_error(fnorm.error);
+  std::fprintf(stderr, "[load] final norm: %s (%llu elements, tier %d)\n", fnorm.name.c_str(),
+               static_cast<unsigned long long>(fnorm.n_elements), fnorm.tier);
+  const std::string final_norm_name = fnorm.name;
   if (ext_enabled_ && ext_norm_plus1_ > 0) {
     // explicit override only for the generic path (arch_norm_mode=plus1)
-    std::vector<float> fv = tensor_f32(gguf ? "output_norm.weight" : "model.norm.weight");
+    std::vector<float> fv = tensor_f32(final_norm_name);
     for (float& x : fv) x += 1.0f;
     w_final_norm_ = upload(fv);
   } else {
     // upload_norm() keeps the architecture-specific zero-centering convention
     // (e.g. deepseek2 MLA); never bypass it for the legacy paths.
-    w_final_norm_ = upload_norm(tensor_f32(gguf ? "output_norm.weight" : "model.norm.weight"));
+    w_final_norm_ = upload_norm(tensor_f32(final_norm_name));
   }
 
   layers_.resize(static_cast<size_t>(ir_.n_layer));
