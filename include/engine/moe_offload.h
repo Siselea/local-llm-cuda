@@ -13,6 +13,7 @@
 // cuda::init() must have been called before constructing a runtime.
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -39,6 +40,9 @@ struct ExpertStats {
   uint64_t copies_async = 0;
   uint64_t copies_sync = 0;
   uint64_t bytes_h2d = 0;
+  uint64_t prefetch_skipped = 0;     // prefetch found no free staging slot (never blocks)
+  uint64_t source_read_errors = 0;   // lazy file-backed read failed (acquire -> nullptr)
+  uint64_t staging_reuses = 0;       // pinned slot memory recycled (no new pool allocation)
   size_t resident_hot_bytes = 0;
   size_t resident_warm_bytes = 0;
 };
@@ -55,6 +59,25 @@ struct SlotInfo {
   int refs = 0;
   uint64_t last_use = 0;
   uint32_t freq = 0;
+};
+
+// One byte range of a file-backed expert source.  A registered expert blob is
+// the concatenation of its segments: for GGUF the gate/up/down per-expert
+// slabs live at three unrelated file offsets.
+struct ExpertSourceSegment {
+  std::string path;
+  long long file_offset = 0;
+  size_t bytes = 0;
+};
+
+// Per-layer expert geometry recorded at registration time, so the forward path
+// can slice a staged expert blob without re-reading the GGUF directory.
+struct LayerLayout {
+  int n_experts = 0;
+  size_t gate_bytes = 0;   // gate slab at offset 0 of the staged blob
+  size_t up_bytes = 0;     // up slab at offset gate_bytes
+  size_t down_bytes = 0;   // down slab at offset gate_bytes + up_bytes
+  size_t expert_bytes() const { return gate_bytes + up_bytes + down_bytes; }
 };
 
 // Per-layer expert-frequency trace with optional exponential decay; predicts
@@ -91,6 +114,22 @@ class MoeOffloadRuntime {
   // Re-registering replaces the source; throws when the slot is referenced or
   // has a copy in flight that cannot be waited out.
   void register_expert(int layer, int expert, const void* host_bytes, size_t bytes);
+
+  // Register the *file source* of one expert: a lightweight descriptor only, no
+  // host copy and no I/O.  The bytes are read lazily into the shared pinned
+  // staging pool the first time the slot is acquired (and re-read after an
+  // eviction), so the pinned footprint stays O(pool) instead of O(model).
+  void register_expert_source(int layer, int expert, const std::string& path,
+                              long long file_offset, size_t bytes);
+  // Multi-segment form (one expert = gate|up|down file ranges).
+  void register_expert_source(int layer, int expert,
+                              const std::vector<ExpertSourceSegment>& segments);
+
+  // Record the per-layer expert geometry used by the forward consumption path.
+  void set_layer_layout(int layer, int n_experts, size_t gate_bytes, size_t up_bytes,
+                        size_t down_bytes);
+  // False when no layout was recorded for that layer (i.e. no offload sources).
+  bool layer_layout(int layer, LayerLayout* out) const;
 
   // Ensure (layer, expert) is device-resident and ready; returns its device
   // pointer, or nullptr when the slot was never registered.
@@ -138,6 +177,10 @@ class MoeOffloadRuntime {
   size_t resident_experts() const;   // Device or CopyInFlight slots
   size_t resident_bytes() const;     // hot + warm resident bytes
   int n_registered() const;
+  // Pinned staging pool: the configured slot count (max(2, prefetch_depth + 2))
+  // and the host bytes actually pinned (grows lazily, bounded by that count).
+  int pool_slots() const;
+  size_t staged_host_bytes() const;
 
  private:
   struct Impl;

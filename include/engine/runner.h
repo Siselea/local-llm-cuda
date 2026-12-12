@@ -692,6 +692,10 @@ class DenseRunner {
   int moe_warm_mb_ = 192;         // warm tier budget (MiB)
   int moe_prefetch_depth_ = 2;    // prefetch depth for the offload runtime
   std::unique_ptr<moe_offload::MoeOffloadRuntime> moe_offload_rt_;  // t6: two-tier expert cache
+  // t9: latched false when the GPU expert math cannot run for this model (no dequant
+  // scratch for a multi-token quantized GEMM, unsupported type): the CPU-placed
+  // expert fast path then stays off and the host path serves those experts.
+  bool moe_offload_math_ok_ = true;
   void* dq_q4k_ = nullptr;
   void* dq_q5k_ = nullptr;
   void* dq_q6k_ = nullptr;

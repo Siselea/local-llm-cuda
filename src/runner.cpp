@@ -3558,12 +3558,13 @@ bool DenseRunner::gemv_typed(const std::string& type, const void* W, int n_out, 
   return true;
 }
 
-// t6: wire the MoE expert-offload runtime (t5) into the model loader.  Every
+// Wire the MoE expert-offload runtime into the model loader.  Every
 // (layer, expert) host source - the fused gate|up|down quantized slices - is
-// registered with the two-tier cache runtime, which copies the bytes into
-// page-locked staging for later H2D.  Purely additive: expert compute still
-// uses the existing paths (runtime consumption is a follow-up task), and every
-// failure mode degrades to "no offload" with a warning instead of aborting.
+// registered as a *lazy file descriptor* (no host copy, no I/O at load time);
+// the runtime reads an expert into its small shared pinned staging pool only
+// when a forward pass acquires it.  Purely additive: every failure mode
+// degrades to "no offload" with a warning instead of aborting, and with
+// moe_offload=false nothing here runs at all.
 void DenseRunner::wire_expert_offload() {
   if (!moe_offload_on_) {
     std::fprintf(stderr, "[offload] moe_offload=false - expert offload runtime not created\n");
@@ -3600,6 +3601,7 @@ void DenseRunner::wire_expert_offload() {
     return nullptr;
   };
   long long n_reg = 0, n_bytes = 0;
+  long long n_max_expert = 0;   // largest registered expert blob (pool slot size)
   int n_skip = 0;
   // Tensor-name helper mirroring load_weights()'s L (GGUF: blk.N.suffix;
   // safetensors containers are gated off before this point).
@@ -3623,51 +3625,57 @@ void DenseRunner::wire_expert_offload() {
     const size_t qg = static_cast<size_t>(tg->nbytes / ne);
     const size_t qu = static_cast<size_t>(tu->nbytes / ne);
     const size_t qd = static_cast<size_t>(td->nbytes / ne);
-    std::vector<uint8_t> blob(qg + qu + qd);
-    std::ifstream fg(g->path, std::ios::binary), fu(g->path, std::ios::binary),
-        fd(g->path, std::ios::binary);
-    bool ok = static_cast<bool>(fg) && static_cast<bool>(fu) && static_cast<bool>(fd);
-    if (!ok) {
-      std::fprintf(stderr, "[offload] cannot open %s for expert registration\n",
-                   g->path.c_str());
-      ++n_skip;
-      continue;
-    }
     const long long base_g = static_cast<long long>(g->data_offset + tg->offset);
     const long long base_u = static_cast<long long>(g->data_offset + tu->offset);
     const long long base_d = static_cast<long long>(g->data_offset + td->offset);
-    for (int e = 0; e < ne; ++e) {
-      fg.seekg(base_g + static_cast<long long>(qg) * e);
-      fu.seekg(base_u + static_cast<long long>(qu) * e);
-      fd.seekg(base_d + static_cast<long long>(qd) * e);
-      fg.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(qg));
-      fu.read(reinterpret_cast<char*>(blob.data() + qg), static_cast<std::streamsize>(qu));
-      fd.read(reinterpret_cast<char*>(blob.data() + qg + qu),
-              static_cast<std::streamsize>(qd));
-      ok = fg.good() && fu.good() && fd.good();
-      if (!ok) break;
+    // Descriptor-only registration: the bytes stay in the GGUF and are read
+    // lazily into the runtime's shared staging pool, so enabling moe_offload no
+    // longer pins the whole expert set at load (13.8 GiB for the 35B models,
+    // which failed in cuMemAllocHost).  Probe the file once per layer so a
+    // missing/unreadable model still degrades to "no offload" up front.
+    {
+      std::ifstream probe(g->path, std::ios::binary);
+      if (!probe) {
+        std::fprintf(stderr, "[offload] cannot open %s for expert registration\n",
+                     g->path.c_str());
+        ++n_skip;
+        continue;
+      }
+    }
+    bool ok = true;
+    for (int e = 0; e < ne && ok; ++e) {
+      std::vector<moe_offload::ExpertSourceSegment> segs;
+      segs.reserve(3);
+      segs.push_back({g->path, base_g + static_cast<long long>(qg) * e, qg});
+      segs.push_back({g->path, base_u + static_cast<long long>(qu) * e, qu});
+      segs.push_back({g->path, base_d + static_cast<long long>(qd) * e, qd});
       try {
-        moe_offload_rt_->register_expert(layer, e, blob.data(), blob.size());
+        moe_offload_rt_->register_expert_source(layer, e, segs);
       } catch (const std::exception& ex) {
         std::fprintf(stderr,
                      "[offload] layer %d expert %d: register failed (%s) - layer skipped\n",
                      layer, e, ex.what());
         ok = false;
-        break;
       }
     }
     if (ok) {
+      moe_offload_rt_->set_layer_layout(layer, ne, qg, qu, qd);
       n_reg += ne;
-      n_bytes += static_cast<long long>(blob.size()) * ne;
+      n_bytes += static_cast<long long>(qg + qu + qd) * ne;
+      if (static_cast<long long>(qg + qu + qd) > n_max_expert) n_max_expert = qg + qu + qd;
     } else {
       ++n_skip;
     }
   }
+  // The pinned footprint is the shared staging pool, not the model.
+  const int pool_slots = std::max(2, moe_prefetch_depth_ + 2);
   std::fprintf(stderr,
-               "[offload] registered %lld experts (%.1f MiB host staging) over %d layers "
-               "(skipped %d); hot=%d MiB warm=%d MiB prefetch_depth=%d. Registration only - "
-               "the acquire/consume path lands in a follow-up task.\n",
+               "[offload] registered %lld lazy expert sources (%.1f MiB) over %d layers "
+               "(skipped %d); pinned staging stays O(pool): %d slots x %.1f MiB = %.1f MiB; "
+               "hot=%d MiB warm=%d MiB prefetch_depth=%d\n",
                n_reg, n_bytes / 1048576.0, static_cast<int>(per_layer.size()), n_skip,
+               pool_slots, static_cast<double>(n_max_expert) / 1048576.0,
+               pool_slots * static_cast<double>(n_max_expert) / 1048576.0,
                moe_hot_mb_, moe_warm_mb_, moe_prefetch_depth_);
 }
 
@@ -4039,6 +4047,23 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
     std::fprintf(stderr, "\n");
   }
   if (kDebug) std::fprintf(stderr, "[dbg]  moe: routing done\n");
+  // t9: feed the offload prefetch predictor with this layer's routing decision
+  // and start pulling the experts it predicts for the next layer.  observe() is
+  // pure bookkeeping; the prefetch issues its H2D copies on the runtime's own
+  // copy stream and never blocks this thread on them (when the shared staging
+  // pool has no free slot the prefetch is skipped and counted in stats).
+  if (moe_offload_rt_ != nullptr) {
+    if (!use_dev && !route.empty()) {
+      std::vector<int> offload_ids;
+      offload_ids.reserve(route.size() * static_cast<size_t>(topk));
+      for (int t = 0; t < n_tokens; ++t)
+        for (const auto& pr2 : route[t]) offload_ids.push_back(pr2.first);
+      if (!offload_ids.empty())
+        moe_offload_rt_->observe(layer, offload_ids.data(),
+                                 static_cast<int>(offload_ids.size()));
+    }
+    moe_offload_rt_->prefetch_next_layer(layer);
+  }
   // GPU-resident layer: no host round trip to hide, so the shared-expert block is
   // issued here (CPU-resident layers already issued it before their single sync).
   if (!any_cpu_pre) run_shared_block();
@@ -4048,6 +4073,20 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
                                                             : ((gpu_experts_ < 0) ? ne : std::min(gpu_experts_, ne));
   const bool any_cpu = gpu_n < ne &&
                        (static_cast<int>(L.host_gate.size()) == ne || !L.h_gate_bytes.empty());
+  // t9: lazy expert offload.  When the loader registered this layer's expert
+  // sources with the offload runtime, CPU-placed experts are pulled through the
+  // GPU on demand (offload_expert below): the runtime stages the expert's bytes
+  // from the GGUF into its shared pinned pool and copies them to a device slot.
+  // Everything degrades to the existing host paths when the runtime is absent,
+  // the layer has no sources, or the expert type is unsupported.
+  moe_offload::LayerLayout offload_ll;
+  const auto offload_type_ok = [](const std::string& t) {
+    return t == "Q4_K" || t == "Q5_K" || t == "Q6_K" || t == "Q8_0";
+  };
+  const bool offload_layer =
+      moe_offload_rt_ != nullptr && !L.h_gate_bytes.empty() &&
+      offload_type_ok(L.h_type_g) && offload_type_ok(L.h_type_u) &&
+      offload_type_ok(L.h_type_d) && moe_offload_rt_->layer_layout(layer, &offload_ll);
   // Pinned staging: pageable copies on WDDM cost ~2 ms each regardless of size,
   // which dominated the per-CPU-layer cost (4-5 copies x 9 layers).
   float* xout_host = nullptr;
@@ -4094,7 +4133,9 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   // whose experts all live on the host never reads it from the device.  The two
   // cuMemcpyHtoD calls are synchronous and on WDDM they flush the queue, so issuing
   // them for every CPU layer cost a hidden wait per layer.
-  if (!all_idx.empty() && gpu_n > 0) {
+  // t9: an offload layer consumes the routing table from the device even when no
+  // expert of it is GPU-resident, so the table has to be uploaded for it too.
+  if (!all_idx.empty() && (gpu_n > 0 || offload_layer)) {
     // Pinned staging + async copies: a synchronous cuMemcpyHtoD flushes the WDDM queue,
     // which cost two queue flushes per host-routed GPU layer (Coder).  The staging
     // buffers are members and are only rewritten by the next run_moe call, which is
@@ -4110,6 +4151,113 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   const int* d_idx_base = static_cast<const int*>(d_idx_.data());
   const float* d_w_base = static_cast<const float*>(d_w_.data());
 
+  // t9: serve one CPU-placed expert from the MoE offload runtime.  The runtime
+  // hands back a device blob laid out gate|up|down; the three QTensor views
+  // below point into it and the exact same gather -> gate/up -> silu -> down ->
+  // scatter sequence the GPU-resident path runs is replayed, so the expert math
+  // does not change - only where the weights live.  Returns false (nothing
+  // issued, no reference taken) when the runtime has no device bytes for
+  // (layer, e); the caller then keeps the host path.
+  auto offload_expert = [&](int e, int mrows) -> bool {
+    // Model-wide latch: when the GPU expert math cannot run for these quantized
+    // views (a model without dense quantized tensors has no dequant scratch, so
+    // matmul above the m==1 GEMV path throws), retrying once per expert per layer
+    // would throw through the whole token loop.  One failed attempt disables the
+    // fast path for the rest of the run; the host path takes over.
+    if (!moe_offload_math_ok_) return false;
+    const void* blob = moe_offload_rt_->acquire(layer, e);
+    if (blob == nullptr) {
+      static bool warned = false;
+      if (!warned) {
+        warned = true;
+        std::fprintf(stderr,
+                     "[offload] layer %d expert %d: no device bytes (unregistered or read "
+                     "failed) - using the host expert path\n", layer, e);
+      }
+      return false;
+    }
+    // One acquire, exactly one release: the guard covers the normal return and
+    // any exception thrown while issuing the kernels (never leaks a reference).
+    struct RefGuard {
+      moe_offload::MoeOffloadRuntime* rt;
+      int layer;
+      int expert;
+      ~RefGuard() { rt->release(layer, expert); }
+    } guard{moe_offload_rt_.get(), layer, e};
+    // The gather -> gate/up -> silu -> down -> scatter sequence can refuse to run
+    // (matmul throws when the model has no dequant scratch for a multi-token
+    // quantized GEMM).  Nothing is accumulated before the final scatter, so a
+    // throw leaves no partial contribution behind: catch, latch and let the host
+    // path compute this expert.
+    bool issued = true;
+    try {
+    const unsigned char* base = static_cast<const unsigned char*>(blob);
+    const int n_out[3] = {expert_inter_, expert_inter_, hidden_};
+    const int n_in[3] = {hidden_, hidden_, expert_inter_};
+    const std::string types[3] = {L.h_type_g, L.h_type_u, L.h_type_d};
+    const int bbs[3] = {L.h_bb_g, L.h_bb_u, L.h_bb_d};
+    const int bes[3] = {L.h_be_g, L.h_be_u, L.h_be_d};
+    // Per-layer layout recorded by the loader (expert-major gate|up|down slabs).
+    const size_t offs[3] = {0, offload_ll.gate_bytes,
+                            offload_ll.gate_bytes + offload_ll.up_bytes};
+    QTensor w[3];
+    for (int p = 0; p < 3; ++p) {
+      w[p].type = types[p];
+      w[p].block_bytes = bbs[p];
+      w[p].block_elems = bes[p];
+      w[p].n_out = n_out[p];
+      w[p].n_in = n_in[p];
+      w[p].valid = true;
+      w[p].raw = base + offs[p];
+    }
+    {
+      int width = hidden_;
+      void* ps = hn_.data();
+      void* pd = gx_.data();
+      void* pi = const_cast<int*>(d_idx_base + exp_off[static_cast<size_t>(e)]);
+      void* args[] = {&ps, &pd, &pi, &width};
+      cuda::launch(k_gather_, mrows, 1, 1, 128, 1, 1, 0, args);
+    }
+    matmul(w[0], mrows, gx_, ggate_);
+    matmul(w[1], mrows, gx_, gup_);
+    {
+      long long total = static_cast<long long>(mrows) * expert_inter_;
+      void* pg = ggate_.data();
+      void* pu = gup_.data();
+      void* pa = gact_.data();
+      void* args[] = {&pg, &pu, &pa, &total};
+      cuda::launch(k_silu_, static_cast<int>((total + 255) / 256), 1, 1, 256, 1, 1, 0, args);
+    }
+    matmul(w[2], mrows, gact_, gdown_);
+    {
+      int width = hidden_;
+      void* pd = xout_.data();
+      void* ps = gdown_.data();
+      void* pi = const_cast<int*>(d_idx_base + exp_off[static_cast<size_t>(e)]);
+      void* pw = const_cast<float*>(d_w_base + exp_off[static_cast<size_t>(e)]);
+      void* args[] = {&pd, &ps, &pi, &pw, &width};
+      cuda::launch(k_scatter_, mrows, 1, 1, 128, 1, 1, 0, args);
+    }
+    } catch (const std::exception& ex) {
+      moe_offload_math_ok_ = false;
+      issued = false;
+      std::fprintf(stderr,
+                   "[offload] GPU expert math unavailable (%s) - falling back to the "
+                   "host expert path for the rest of the run\n", ex.what());
+    }
+    if (!issued) return false;
+    // The kernels are queued on the compute stream; the guard's release()
+    // records that point so an eviction cannot free the blob before they read it.
+    static bool traced = false;   // one line per process: proves the path is live
+    if (!traced) {
+      traced = true;
+      std::fprintf(stderr,
+                   "[offload] serving CPU-placed experts from lazily staged file sources "
+                   "(first: layer %d expert %d)\n", layer, e);
+    }
+    return true;
+  };
+
   // ---- batched host expert pass ------------------------------------------------
   // Every routed CPU expert of this layer is evaluated in two parallel regions
   // (gate+up+silu, then down).  The per-expert loop below woke the thread pool and
@@ -4119,7 +4267,11 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   static const bool cpu_moe_batch = engine::config::get_bool("cpu_moe_batch");
   const bool cpu_quant_host = any_cpu && !L.h_gate_bytes.empty() && hn_host != nullptr;
   bool cpu_batched = false;
-  if (cpu_quant_host && cpu_moe_batch && !ENGINE_ENV_ON("ENGINE_EXPERT_ARENA")) {
+  // t9: with offload sources for this layer the per-expert loop below must see
+  // the CPU-placed experts (it can serve them from the GPU), so the batched host
+  // pass is skipped and the loop keeps its per-expert fallbacks.
+  if (cpu_quant_host && cpu_moe_batch && !offload_layer &&
+      !ENGINE_ENV_ON("ENGINE_EXPERT_ARENA")) {
     const int inter = expert_inter_;
     const std::size_t g_slab_g = static_cast<std::size_t>(inter) * hidden_ / L.h_be_g * L.h_bb_g;
     const std::size_t g_slab_u = static_cast<std::size_t>(inter) * hidden_ / L.h_be_u * L.h_bb_u;
@@ -4471,6 +4623,9 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       continue;
     }
     if (e >= gpu_n) {
+      // t9: pull this CPU-placed expert through the GPU when the offload runtime
+      // holds its device bytes; any failure falls through to the host paths.
+      if (offload_layer && offload_expert(e, m)) continue;
       if (cpu_batched) continue;   // already computed in the batched host pass above
       if (ENGINE_ENV_ON("ENGINE_DBG_CPULAYER") && n_tokens == 2 && layer >= 17)
         std::fprintf(stderr, "[cpulayer] layer %d e=%d quant_branch=%d host_f32=%zu\n", layer, e,

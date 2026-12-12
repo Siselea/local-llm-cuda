@@ -310,6 +310,8 @@ GitHub Actions（`.github/workflows/`）：
 - [`docs/RUST_FEASIBILITY.md`](docs/RUST_FEASIBILITY.md) — Rust 优化可行性评估（Q4_K 逐位对拍：Rust 慢 1.34–1.55×，无收益）
 - [`docs/RUST-PROBE-REPORT.md`](docs/RUST-PROBE-REPORT.md) — Rust 工具链/内核探针的完整实测数据
 - [`docs/BENCH-35B-VS-LLAMACPP.md`](docs/BENCH-35B-VS-LLAMACPP.md) — 35B 与 llama.cpp 的同条件 benchmark
+- [`docs/moe_offload_design.md`](docs/moe_offload_design.md) — MoE 专家 offload 设计（两级缓存、淘汰评分、异步拷贝、预取）
+- [`docs/moe_offload_architecture_summary.md`](docs/moe_offload_architecture_summary.md) — 同一功能的代码地图、API 契约与接线状态
 - [`rust-probe/README.md`](rust-probe/README.md) — Rust 可行性原型（不参与 `build.sh`）
 - [`docs/reports/INDEX.md`](docs/reports/INDEX.md) — **开发报告总索引**（性能/验证/根因分析）
 - [`CHANGELOG.md`](CHANGELOG.md) — 版本变更记录（v0.1.14 起）

@@ -147,10 +147,10 @@ Q5_K 12288x4096  = q5k_dp4a_s
 |---|---|---|---|---|---|
 | `q4km_decode` | `--no-q4km-decode` | `ENGINE_Q4KM_DECODE` | bool | `true` | Q4_K matvec 用自研 decode GEMV（q4km_gemv_decode，约 1.3× 基线）；n_in%256≠0 或 batch>1 时自动回退 gemv_q4k |
 | `q4km_prefill` | `--q4km-prefill` | `ENGINE_Q4KM_PREFILL` | bool | `false` | Q4_K prefill 用自研 tensor-core GEMM（融合 dequant+GEMM）代替 dequant→f16→cuBLAS 路径；默认关，待 A/B 验证 |
-| `moe_offload` | `--no-moe-offload` | `ENGINE_MOE_OFFLOAD` | bool | `false` | 启用 MoE 专家卸载：host pinned staging + 设备 hot/warm 两级缓存，异步 PCIe 预取。默认关（t7 实测：21.8GB 专家 eager 注册需 13.8GiB host pinned staging，32GB 主机上 `cuMemAllocHost` OOM 导致加载失败）；懒注册落地后再评估默认开 |
+| `moe_offload` | `--no-moe-offload` | `ENGINE_MOE_OFFLOAD` | bool | `false` | 启用 MoE 专家卸载：懒文件源 + 共享 pinned staging 池 + 设备 hot/warm 两级缓存，异步 PCIe 预取，CPU 侧专家按需走 GPU 计算。加载期只登记 (layer, expert) → 文件路径/偏移/长度的描述符，不读专家字节、不占 pinned 内存：35B 专家集（此前 eager 注册需 13.8GiB pinned staging，32GB 主机上 `cuMemAllocHost` OOM）现在只占 max(2, prefetch_depth+2) 个池槽。默认仍关，是否转正由基准测量决定 |
 | `moe_hot_mb` | `--moe-hot-mb <v>` | `ENGINE_MOE_HOT_MB` | int | `384` | 设备 hot 缓存大小（MiB，0–8192），放常用专家 |
 | `moe_warm_mb` | `--moe-warm-mb <v>` | `ENGINE_MOE_WARM_MB` | int | `192` | 设备 warm 缓存大小（MiB，0–8192） |
-| `moe_prefetch_depth` | `--moe-prefetch-depth <v>` | `ENGINE_MOE_PREFETCH_DEPTH` | int | `2` | 预取提前层数（0–64） |
+| `moe_prefetch_depth` | `--moe-prefetch-depth <v>` | `ENGINE_MOE_PREFETCH_DEPTH` | int | `2` | 预取提前层数（0–64）。pinned staging 池槽数 = max(2, 本值 + 2)，每槽按最大专家尺寸懒分配；池满时预取直接跳过（stats.prefetch_skipped），不阻塞调用线程 |
 
 ### 3.3 执行 / CUDA Graph
 

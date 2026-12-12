@@ -330,6 +330,129 @@ void test_gguf_roundtrip(const std::string& dir) {
   }
 }
 
+// --- t9: lazy file-backed expert sources ------------------------------------
+// Register per-expert file descriptors (no host copy, no I/O at load), then
+// prove the bytes are read from the file at acquire time, land on the device
+// bit-exactly, are re-read after an eviction, and that the shared pinned
+// staging pool stays bounded by its slot count instead of the model size.
+void test_lazy_file_sources() {
+  const int kExperts = 6;
+  const size_t kGate = 4096, kUp = 4096, kDown = 2048;
+  const size_t kExpert = kGate + kUp + kDown;
+  const size_t kPad = 512;
+  const char* path = "build/t9_lazy_source.bin";
+
+  // File layout mirrors one GGUF layer: three expert-major slabs at unrelated
+  // offsets (gate | pad | up | pad | down), so every expert source is a
+  // three-segment descriptor rather than one contiguous range.
+  const size_t off_g = 0;
+  const size_t off_u = off_g + kGate * kExperts + kPad;
+  const size_t off_d = off_u + kUp * kExperts + kPad;
+  std::vector<unsigned char> file(off_d + kDown * kExperts + kPad, 0);
+  std::vector<std::vector<unsigned char>> expect;
+  expect.reserve(kExperts);
+  for (int e = 0; e < kExperts; ++e) {
+    std::vector<unsigned char> g = blob(kGate, 100 + e);
+    std::vector<unsigned char> u = blob(kUp, 200 + e);
+    std::vector<unsigned char> d = blob(kDown, 300 + e);
+    std::memcpy(file.data() + off_g + kGate * e, g.data(), kGate);
+    std::memcpy(file.data() + off_u + kUp * e, u.data(), kUp);
+    std::memcpy(file.data() + off_d + kDown * e, d.data(), kDown);
+    std::vector<unsigned char> whole;
+    whole.insert(whole.end(), g.begin(), g.end());
+    whole.insert(whole.end(), u.begin(), u.end());
+    whole.insert(whole.end(), d.begin(), d.end());
+    expect.push_back(std::move(whole));
+  }
+  {
+    std::ofstream f(path, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(file.data()),
+            static_cast<std::streamsize>(file.size()));
+    check(f.good(), "lazy: temp source file written");
+  }
+
+  OffloadConfig cfg;
+  cfg.hot_budget_bytes = 2 * kExpert;   // two experts
+  cfg.warm_budget_bytes = kExpert;
+  cfg.prefetch_depth = 0;               // pool = max(2, 0 + 2) = 2 slots
+  MoeOffloadRuntime r(cfg);
+
+  for (int e = 0; e < kExperts; ++e) {
+    std::vector<moe_offload::ExpertSourceSegment> segs;
+    segs.push_back({path, static_cast<long long>(off_g + kGate * e), kGate});
+    segs.push_back({path, static_cast<long long>(off_u + kUp * e), kUp});
+    segs.push_back({path, static_cast<long long>(off_d + kDown * e), kDown});
+    bool threw = false;
+    try {
+      r.register_expert_source(0, e, segs);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    check(!threw, "lazy: register_expert_source");
+  }
+  r.set_layer_layout(0, kExperts, kGate, kUp, kDown);
+  check(r.n_registered() == kExperts, "lazy: all sources registered");
+  // Descriptor-only registration: nothing was read or pinned up front.
+  check(r.staged_host_bytes() == 0, "lazy: no staging pinned at registration");
+  check(r.pool_slots() == 2, "lazy: pool slot count = max(2, depth + 2)");
+  moe_offload::LayerLayout ll;
+  check(r.layer_layout(0, &ll) && ll.n_experts == kExperts && ll.gate_bytes == kGate &&
+            ll.up_bytes == kUp && ll.down_bytes == kDown && ll.expert_bytes() == kExpert,
+        "lazy: layer layout recorded");
+
+  // Every acquire must read the expert's three file ranges and reproduce them
+  // bit-exactly on the device.
+  std::vector<unsigned char> back(kExpert);
+  size_t staged_peak = 0;
+  for (int e = 0; e < kExperts; ++e) {
+    const void* dev = r.acquire(0, e);
+    check(dev != nullptr, "lazy: acquire file-backed expert");
+    check(r.download_expert(0, e, back.data()) && back == expect[static_cast<size_t>(e)],
+          "lazy: file bytes land bit-exactly");
+    staged_peak = std::max(staged_peak, r.staged_host_bytes());
+    r.release(0, e);
+  }
+  // Six experts went through a two-slot pool: bounded staging + slot reuse.
+  check(staged_peak <= static_cast<size_t>(r.pool_slots()) * kExpert,
+        "lazy: pinned staging bounded by pool, not expert count");
+  check(r.staged_host_bytes() <= static_cast<size_t>(r.pool_slots()) * kExpert,
+        "lazy: staging returns to the pool bound");
+  check(r.stats().staging_reuses > 0, "lazy: pool slots reused across acquires");
+  check(r.stats().source_read_errors == 0, "lazy: no read errors on valid sources");
+
+  // Expert 0 has been evicted by budget pressure: acquiring it again must
+  // re-read the file and still produce identical bytes.
+  check(r.stats().evictions > 0, "lazy: eviction under budget pressure");
+  const void* again = r.acquire(0, 0);
+  check(again != nullptr, "lazy: re-acquire after eviction");
+  check(r.download_expert(0, 0, back.data()) && back == expect[0],
+        "lazy: re-read after eviction bit-exact");
+  r.release(0, 0);
+
+  // A source that cannot be read must degrade to acquire() == nullptr (the
+  // forward path then keeps its host expert path) instead of throwing.
+  r.register_expert_source(1, 0, "build/t9_missing_source.bin", 0, 1024);
+  check(r.acquire(1, 0) == nullptr, "lazy: unreadable source -> nullptr");
+  check(r.stats().source_read_errors >= 1, "lazy: unreadable source counted");
+
+  // One-segment descriptor form + the "prefetch never blocks the caller"
+  // contract: with both pool slots leased by in-flight prefetches, further
+  // prefetches are skipped and counted instead of waiting or throwing.
+  for (int e = 0; e < kExperts; ++e)
+    r.register_expert_source(2, e, path, static_cast<long long>(off_g + kGate * e), kGate);
+  int issued = 0;
+  for (int e = 0; e < kExperts; ++e)
+    if (r.prefetch(2, e)) ++issued;
+  check(issued <= r.pool_slots(), "lazy: prefetch never exceeds the pool");
+  check(r.stats().prefetch_skipped > 0, "lazy: prefetch skips when no slot is free");
+  check(r.staged_host_bytes() <= static_cast<size_t>(r.pool_slots()) *
+                                     std::max(kGate, kExpert),
+        "lazy: staging still pool-bounded after prefetch");
+  r.wait_copies();
+
+  std::remove(path);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -350,6 +473,7 @@ int main(int argc, char** argv) {
     ok &= run("async_prefetch", test_async_prefetch);
     ok &= run("prefetch_next_layer", test_prefetch_next_layer);
     ok &= run("predictor", test_predictor);
+    ok &= run("lazy_file_sources", test_lazy_file_sources);
     ok &= run("gguf_roundtrip", [&]() {
       test_gguf_roundtrip(fixture);
       return true;
