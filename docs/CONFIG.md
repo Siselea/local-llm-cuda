@@ -137,6 +137,21 @@ Q5_K 12288x4096  = q5k_dp4a_s
 | `assume_yes` | `--yes` | `ENGINE_ASSUME_YES` | bool | `false` | 跳过全部询问，直接使用计算出的默认值（脚本/CI 友好） |
 | `model_dir` | `--model-dir <v>` | `ENGINE_MODEL_DIR` | string | `""` | 追加的模型扫描目录（`;` 分隔多个），排在内置目录之前；空 = 内置列表（exe 同目录 `models/`、`../models/`、`<MODEL_DIR>`、`%USERPROFILE%/Downloads`、`%USERPROFILE%/.cache`） |
 
+#### 3.2.2 Q4_K_M 自研内核与 MoE 专家卸载（t6）
+
+自研 Q4_K_M 内核（`include/engine/q4km_kernels.h`）与 MoE 专家卸载运行时
+（`include/engine/moe_offload.h`）由以下配置项控制。所有路径都有回退：内核/
+运行时不可用或形状不支持时自动退回 cuBLAS / 基线 GEMV 路径。
+
+| key | CLI | env | 类型 | 默认 | 说明 |
+|---|---|---|---|---|---|
+| `q4km_decode` | `--no-q4km-decode` | `ENGINE_Q4KM_DECODE` | bool | `true` | Q4_K matvec 用自研 decode GEMV（q4km_gemv_decode，约 1.3× 基线）；n_in%256≠0 或 batch>1 时自动回退 gemv_q4k |
+| `q4km_prefill` | `--q4km-prefill` | `ENGINE_Q4KM_PREFILL` | bool | `false` | Q4_K prefill 用自研 tensor-core GEMM（融合 dequant+GEMM）代替 dequant→f16→cuBLAS 路径；默认关，待 A/B 验证 |
+| `moe_offload` | `--no-moe-offload` | `ENGINE_MOE_OFFLOAD` | bool | `false` | 启用 MoE 专家卸载：host pinned staging + 设备 hot/warm 两级缓存，异步 PCIe 预取。默认关（t7 实测：21.8GB 专家 eager 注册需 13.8GiB host pinned staging，32GB 主机上 `cuMemAllocHost` OOM 导致加载失败）；懒注册落地后再评估默认开 |
+| `moe_hot_mb` | `--moe-hot-mb <v>` | `ENGINE_MOE_HOT_MB` | int | `384` | 设备 hot 缓存大小（MiB，0–8192），放常用专家 |
+| `moe_warm_mb` | `--moe-warm-mb <v>` | `ENGINE_MOE_WARM_MB` | int | `192` | 设备 warm 缓存大小（MiB，0–8192） |
+| `moe_prefetch_depth` | `--moe-prefetch-depth <v>` | `ENGINE_MOE_PREFETCH_DEPTH` | int | `2` | 预取提前层数（0–64） |
+
 ### 3.3 执行 / CUDA Graph
 
 | key | CLI | env | 类型 | 默认 | 说明 |

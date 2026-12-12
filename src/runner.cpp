@@ -20,6 +20,8 @@
 #include "engine/cuda.h"
 #include "engine/fp16.h"
 #include "engine/kernels.h"
+#include "engine/q4km_kernels.h"
+#include "engine/moe_offload.h"
 #include "engine/st.h"
 
 
@@ -628,7 +630,8 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                     kernels::kAttnTiledGqa +
                     kernels::kGdDelta128Smem +
                     kernels::kGdDelta128Reg + kernels::kF16ToF32 + kernels::kGeluMul +
-                    kernels::kScaleInplace + kernels::kSoftcapInplace + kernels::kAttnCfg;
+                    kernels::kScaleInplace + kernels::kSoftcapInplace + kernels::kAttnCfg +
+                    q4km::kGemvDecode + q4km::kGemmPrefill;
   mod_ = std::make_unique<cuda::Module>(cuda::compile_ptx(src, "runner.cu"));
   k_rms_ = mod_->kernel("rmsnorm");
   k_rms4_ = mod_->kernel("rmsnorm4");
@@ -725,6 +728,10 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_mlakvsplit_ = mod_->kernel("mla_kv_split");
   gemv_q4k_ = mod_->kernel("gemv_q4k");
   gemv_q4k_x4_ = mod_->kernel("gemv_q4k_x4");
+  // t6: fused Q4_K_M kernels (unconditional - the strings are in the module src
+  // above, so these handles always resolve; config flags gate their USE).
+  q4km_decode_ = mod_->kernel("q4km_gemv_decode");
+  q4km_prefill_ = mod_->kernel("q4km_gemm_prefill");
   gemv_q5k_x4_ = mod_->kernel("gemv_q5k_x4");
   gemv_q6k_x4_ = mod_->kernel("gemv_q6k_x4");
   gemv_q5_0_x4_ = mod_->kernel("gemv_q5_0_x4");
@@ -921,6 +928,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   for (const auto& w : ir_.warnings) std::fprintf(stderr, "[warn] %s\n", w.c_str());
   try {
     load_weights();
+    wire_expert_offload();
   } catch (const std::exception& e) {
     const std::string variant = ir_.ssm.variant != "none"
                                     ? "hybrid-ssm/" + ir_.ssm.variant
@@ -3531,7 +3539,11 @@ void DenseRunner::ensure_expert_scratch() {
 bool DenseRunner::gemv_typed(const std::string& type, const void* W, int n_out, int n_in,
                              cuda::Buffer& in, cuda::Buffer& out) {
   void* fn = nullptr;
-  if (type == "Q4_K") fn = gemv_q4k_;
+  if (type == "Q4_K") {
+    // t6: fused Q4_K decode GEMV - drop-in (same signature and launch shape as
+    // gemv_q4k).  Falls back to the baseline kernel when disabled or K % 256 != 0.
+    fn = (q4km_decode_on_ && q4km_decode_ && n_in % 256 == 0) ? q4km_decode_ : gemv_q4k_;
+  }
   else if (type == "Q5_K") fn = gemv_q5k_;
   else if (type == "Q6_K") fn = gemv_q6k_;
   else if (type == "Q8_0") fn = gemv_q8_0_;
@@ -3544,6 +3556,119 @@ bool DenseRunner::gemv_typed(const std::string& type, const void* W, int n_out, 
   void* args[] = {&pw, &px, &py, &nin, &nout};
   cuda::launch(fn, (n_out + 7) / 8, 1, 1, 256, 1, 1, 0, args);
   return true;
+}
+
+// t6: wire the MoE expert-offload runtime (t5) into the model loader.  Every
+// (layer, expert) host source - the fused gate|up|down quantized slices - is
+// registered with the two-tier cache runtime, which copies the bytes into
+// page-locked staging for later H2D.  Purely additive: expert compute still
+// uses the existing paths (runtime consumption is a follow-up task), and every
+// failure mode degrades to "no offload" with a warning instead of aborting.
+void DenseRunner::wire_expert_offload() {
+  if (!moe_offload_on_) {
+    std::fprintf(stderr, "[offload] moe_offload=false - expert offload runtime not created\n");
+    return;
+  }
+  const std::map<int, uint64_t> per_layer = ir_.expert_bytes_per_layer();
+  const int ne = ir_.moe.n_expert;
+  if (per_layer.empty() || ne <= 0) {
+    std::fprintf(stderr, "[offload] model has no MoE experts - nothing to register\n");
+    return;
+  }
+  if (container_ == Container::Safetensors) {
+    std::fprintf(stderr,
+                 "[offload] safetensors container: expert registration is GGUF-only "
+                 "for now - skipping (expert compute unaffected)\n");
+    return;
+  }
+  auto g = std::static_pointer_cast<gguf::Model>(gguf_);
+  moe_offload::OffloadConfig oc;
+  oc.hot_budget_bytes = static_cast<size_t>(moe_hot_mb_) << 20;
+  oc.warm_budget_bytes = static_cast<size_t>(moe_warm_mb_) << 20;
+  oc.prefetch_depth = moe_prefetch_depth_;
+  try {
+    moe_offload_rt_ = std::make_unique<moe_offload::MoeOffloadRuntime>(oc);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "[offload] runtime init failed (%s) - continuing without offload\n",
+                 e.what());
+    moe_offload_rt_.reset();
+    return;
+  }
+  auto find_t = [&g](const std::string& nm) -> const gguf::TensorInfo* {
+    for (const auto& t : g->tensors)
+      if (t.name == nm) return &t;
+    return nullptr;
+  };
+  long long n_reg = 0, n_bytes = 0;
+  int n_skip = 0;
+  // Tensor-name helper mirroring load_weights()'s L (GGUF: blk.N.suffix;
+  // safetensors containers are gated off before this point).
+  const auto L = [&](int i, const char* suffix) -> std::string {
+    return g ? ("blk." + std::to_string(i) + "." + suffix)
+             : ("model.layers." + std::to_string(i) + "." + suffix);
+  };
+  for (const auto& kv : per_layer) {
+    const int layer = kv.first;
+    const gguf::TensorInfo* tg = find_t(L(layer, "ffn_gate_exps.weight"));
+    const gguf::TensorInfo* tu = find_t(L(layer, "ffn_up_exps.weight"));
+    const gguf::TensorInfo* td = find_t(L(layer, "ffn_down_exps.weight"));
+    if (!tg || !tu || !td || tg->nbytes == 0 || tu->nbytes == 0 || td->nbytes == 0 ||
+        tg->nbytes % ne != 0 || tu->nbytes % ne != 0 || td->nbytes % ne != 0) {
+      std::fprintf(stderr,
+                   "[offload] layer %d: expert tensors missing or not per-expert divisible "
+                   "- layer skipped\n", layer);
+      ++n_skip;
+      continue;
+    }
+    const size_t qg = static_cast<size_t>(tg->nbytes / ne);
+    const size_t qu = static_cast<size_t>(tu->nbytes / ne);
+    const size_t qd = static_cast<size_t>(td->nbytes / ne);
+    std::vector<uint8_t> blob(qg + qu + qd);
+    std::ifstream fg(g->path, std::ios::binary), fu(g->path, std::ios::binary),
+        fd(g->path, std::ios::binary);
+    bool ok = static_cast<bool>(fg) && static_cast<bool>(fu) && static_cast<bool>(fd);
+    if (!ok) {
+      std::fprintf(stderr, "[offload] cannot open %s for expert registration\n",
+                   g->path.c_str());
+      ++n_skip;
+      continue;
+    }
+    const long long base_g = static_cast<long long>(g->data_offset + tg->offset);
+    const long long base_u = static_cast<long long>(g->data_offset + tu->offset);
+    const long long base_d = static_cast<long long>(g->data_offset + td->offset);
+    for (int e = 0; e < ne; ++e) {
+      fg.seekg(base_g + static_cast<long long>(qg) * e);
+      fu.seekg(base_u + static_cast<long long>(qu) * e);
+      fd.seekg(base_d + static_cast<long long>(qd) * e);
+      fg.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(qg));
+      fu.read(reinterpret_cast<char*>(blob.data() + qg), static_cast<std::streamsize>(qu));
+      fd.read(reinterpret_cast<char*>(blob.data() + qg + qu),
+              static_cast<std::streamsize>(qd));
+      ok = fg.good() && fu.good() && fd.good();
+      if (!ok) break;
+      try {
+        moe_offload_rt_->register_expert(layer, e, blob.data(), blob.size());
+      } catch (const std::exception& ex) {
+        std::fprintf(stderr,
+                     "[offload] layer %d expert %d: register failed (%s) - layer skipped\n",
+                     layer, e, ex.what());
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      n_reg += ne;
+      n_bytes += static_cast<long long>(blob.size()) * ne;
+    } else {
+      ++n_skip;
+    }
+  }
+  std::fprintf(stderr,
+               "[offload] registered %lld experts (%.1f MiB host staging) over %d layers "
+               "(skipped %d); hot=%d MiB warm=%d MiB prefetch_depth=%d. Registration only - "
+               "the acquire/consume path lands in a follow-up task.\n",
+               n_reg, n_bytes / 1048576.0, static_cast<int>(per_layer.size()), n_skip,
+               moe_hot_mb_, moe_warm_mb_, moe_prefetch_depth_);
 }
 
 void DenseRunner::matvec_f32_ptr(const void* W, int n_out, int n_in, cuda::Buffer& in,
@@ -4952,6 +5077,22 @@ void DenseRunner::matmul(const QTensor& w, int n_tokens, cuda::Buffer& in, cuda:
   static const bool skip_gemm_dbg = ENGINE_ENV_ON("ENGINE_SKIP_GEMM");
   if (skip_gemm_dbg && n_tokens > 1) return;
   static const bool want_f16 = prefill_f16_;
+  // t6: fused Q4_K dequant+GEMM prefill (q4km_gemm_prefill).  Opt-in via
+  // q4km_prefill (default off pending A/B on target models): A is the f32
+  // activation buffer (the kernel rounds to f16 internally, bit-identical to
+  // the x_half_ conversion path), C is the f32 output, and W stays quantized -
+  // no dequant slab pass.  Any unsupported shape falls through to the
+  // dequant+cuBLAS path below.
+  if (q4km_prefill_on_ && q4km_prefill_ && n_tokens > 1 && w.type == "Q4_K" &&
+      w.n_in % 256 == 0) {
+    int M = static_cast<int>(n_tokens), N = w.n_out, K = w.n_in;
+    void* pw = const_cast<unsigned char*>(w.data_ptr());
+    void* pa = in.data();
+    void* pc = out.data();
+    void* qargs[] = {&pw, &pa, &pc, &M, &N, &K};
+    cuda::launch(q4km_prefill_, (N + 63) / 64, (M + 63) / 64, 1, 128, 1, 1, 0, qargs);
+    return;
+  }
   const bool want_acc16 = want_f16 && prefill_f16_acc_;
   if (want_f16 && n_tokens > 1) {
     // x8 variants: one warp per super-block, 8 values/lane and a 16 B store.  Measured
@@ -5163,7 +5304,13 @@ void DenseRunner::run_gemv_plan(const GemvChoice& c, const QTensor& w, cuda::Buf
     case GemvPlan::kNone:
       break;
     case GemvPlan::Q4K:
-      cuda::launch(gemv_q4k_, (w.n_out + 7) / 8, 1, 1, 256, 1, 1, 0, args);
+      // t6: fused Q4_K decode GEMV when enabled and K is 256-aligned; otherwise
+      // the baseline kernel (unchanged fallback).
+      if (q4km_decode_on_ && q4km_decode_ && w.n_in % 256 == 0) {
+        cuda::launch(q4km_decode_, (w.n_out + 7) / 8, 1, 1, 256, 1, 1, 0, args);
+      } else {
+        cuda::launch(gemv_q4k_, (w.n_out + 7) / 8, 1, 1, 256, 1, 1, 0, args);
+      }
       return;
     case GemvPlan::Q4K_X4:
       cuda::launch(gemv_q4k_x4_, (w.n_out + 31) / 32, 1, 1, 256, 1, 1, 0, args);
@@ -5506,6 +5653,13 @@ void DenseRunner::load_config_snapshot() {
   q6k_dp4a_split_max_nout_ = static_cast<int>(cfg.get_int("q6k_dp4a_split_max_nout"));
   small_nout_split_max_ = static_cast<int>(cfg.get_int("small_nout_split_max"));
   q6k_split_cfg_ = static_cast<int>(cfg.get_int("q6k_split"));
+  // t6: fused Q4_K_M kernel gates + MoE expert-offload runtime config.
+  q4km_decode_on_ = cfg.get_bool("q4km_decode");
+  q4km_prefill_on_ = cfg.get_bool("q4km_prefill");
+  moe_offload_on_ = cfg.get_bool("moe_offload");
+  moe_hot_mb_ = static_cast<int>(cfg.get_int("moe_hot_mb"));
+  moe_warm_mb_ = static_cast<int>(cfg.get_int("moe_warm_mb"));
+  moe_prefetch_depth_ = static_cast<int>(cfg.get_int("moe_prefetch_depth"));
   vram_extend_ = cfg.get_bool("vram_extend");
   vram_auto_layers_ = cfg.get_bool("vram_auto_layers");
   vram_auto_layers_max_ = static_cast<int>(cfg.get_int("vram_auto_layers_max"));

@@ -11,6 +11,7 @@
 #include "engine/cuda.h"
 #include "engine/ir.h"
 #include "engine/kernel_select.h"
+#include "engine/moe_offload.h"
 
 namespace runner {
 
@@ -353,6 +354,7 @@ class DenseRunner {
   int ext_norm_plus1_ = -1;        // -1 auto/direct, 0 direct, 1 (1+w)
 
   void load_weights();
+  void wire_expert_offload();  // t6: register MoE expert host sources with the offload runtime
   void run_layer(int layer, int n_tokens, int start_pos);
   void run_layer_body(int layer, int n_tokens, int start_pos);
   cuda::PinnedBuffer hn_pin_, rl_pin_, logits_pin_;
@@ -680,6 +682,16 @@ class DenseRunner {
   void* gemv_q6k_ = nullptr;
   void* gemv_q8_0_ = nullptr;
   void* gemv_q5_0_ = nullptr;
+  // t6: fused Q4_K_M kernels (include/engine/q4km_kernels.h) + MoE expert offload runtime.
+  void* q4km_decode_ = nullptr;   // q4km_gemv_decode: fused dequant+matvec, decode path
+  void* q4km_prefill_ = nullptr;  // q4km_gemm_prefill: fused dequant+GEMM, prefill path
+  bool q4km_decode_on_ = false;   // config gate q4km_decode (default on)
+  bool q4km_prefill_on_ = false;  // config gate q4km_prefill (default off)
+  bool moe_offload_on_ = false;   // config gate moe_offload (default on)
+  int moe_hot_mb_ = 384;          // hot tier budget (MiB)
+  int moe_warm_mb_ = 192;         // warm tier budget (MiB)
+  int moe_prefetch_depth_ = 2;    // prefetch depth for the offload runtime
+  std::unique_ptr<moe_offload::MoeOffloadRuntime> moe_offload_rt_;  // t6: two-tier expert cache
   void* dq_q4k_ = nullptr;
   void* dq_q5k_ = nullptr;
   void* dq_q6k_ = nullptr;

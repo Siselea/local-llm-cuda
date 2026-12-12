@@ -345,7 +345,18 @@ int cmd_plan(const std::string& path, int ctx, double vram_gib, bool vram_given,
              const std::string& json_out) {
   Loaded l = load(path);
   const auto& m = l.model;
-  auto p = planner::compute(m, ctx, kv_type, static_cast<uint64_t>(vram_gib * (1ull << 30)));
+  // t6: expert-offload cache plan (moe_offload flags) for the placement report.
+  planner::OffloadBudget ob;
+  {
+    auto& cfg_plan = engine::config::Config::get();
+    if (cfg_plan.get_bool("moe_offload")) {
+      ob.hot_bytes = static_cast<uint64_t>(cfg_plan.get_int("moe_hot_mb")) << 20;
+      ob.warm_bytes = static_cast<uint64_t>(cfg_plan.get_int("moe_warm_mb")) << 20;
+      ob.prefetch_depth = cfg_plan.get_int("moe_prefetch_depth");
+    }
+  }
+  auto p = planner::compute(m, ctx, kv_type, static_cast<uint64_t>(vram_gib * (1ull << 30)),
+                            planner::DEFAULT_VRAM_RESERVE, planner::DEFAULT_WORKSPACE, &ob);
 
   // The placement decision and the pre-load ctx recommendation use the same memory
   // inputs as the budget plan.  --vram-gib / --host-gib simulate the device/host

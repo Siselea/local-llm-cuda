@@ -20,6 +20,22 @@ constexpr double T_COPY_LAT_US = 16.6;
 constexpr uint64_t DEFAULT_VRAM_RESERVE = 1024ull << 20;
 constexpr uint64_t DEFAULT_WORKSPACE = 256ull << 20;
 
+// t6: expert-offload cache plan.  OffloadBudget is the caller-provided input
+// (mirrors moe_offload::OffloadConfig budgets without pulling CUDA deps here);
+// OffloadPlan is what compute() reports.
+struct OffloadBudget {
+  uint64_t hot_bytes = 0;
+  uint64_t warm_bytes = 0;
+  int prefetch_depth = 0;
+};
+
+struct OffloadPlan {
+  bool enabled = false;
+  uint64_t hot_bytes = 0, warm_bytes = 0;
+  int prefetch_depth = 0;
+  int experts_cached_est = 0;  // rough device-resident experts per layer
+};
+
 struct PlacementPlan {
   int ctx = 0;
   // KV layout the runner actually allocates (0 f32 / 1 q8_0 / 2 q4_0).  This used to
@@ -38,11 +54,14 @@ struct PlacementPlan {
   bool fully_resident = false;
   double proj_decode_cpu_ms = 0, proj_decode_pcie_ms = 0;
   std::vector<std::string> notes;
+
+  OffloadPlan offload;  // t6: expert-offload cache plan
 };
 
 PlacementPlan compute(const ir::Model& m, int ctx = 8192, int kv_type = 0,
                       uint64_t vram_total = 12ull << 30,
                       uint64_t vram_reserve = DEFAULT_VRAM_RESERVE,
-                      uint64_t workspace = DEFAULT_WORKSPACE);
+                      uint64_t workspace = DEFAULT_WORKSPACE,
+                      const OffloadBudget* offload = nullptr);  // t6
 
 }  // namespace planner

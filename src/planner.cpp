@@ -21,7 +21,8 @@
 namespace planner {
 
 PlacementPlan compute(const ir::Model& m, int ctx, int kv_type, uint64_t vram_total,
-                      uint64_t vram_reserve, uint64_t workspace) {
+                      uint64_t vram_reserve, uint64_t workspace,
+                      const OffloadBudget* offload) {
   PlacementPlan p;
   p.ctx = ctx;
   p.kv_type = kv_type;
@@ -39,6 +40,29 @@ PlacementPlan compute(const ir::Model& m, int ctx, int kv_type, uint64_t vram_to
   p.expert_total = m.expert_bytes();
   p.expert_per_layer = m.expert_bytes_per_layer();
   const int n_moe_layers = static_cast<int>(p.expert_per_layer.size());
+
+  // t6: expert-offload cache plan (hot/warm device tiers over PCIe-streamed experts).
+  if (offload != nullptr) {
+    p.offload.enabled = true;
+    p.offload.hot_bytes = offload->hot_bytes;
+    p.offload.warm_bytes = offload->warm_bytes;
+    p.offload.prefetch_depth = offload->prefetch_depth;
+    const uint64_t tier = offload->hot_bytes + offload->warm_bytes;
+    int cached = 0;
+    if (!p.expert_per_layer.empty() && m.moe.n_expert > 0) {
+      const uint64_t layer_bytes = p.expert_per_layer.begin()->second;
+      const uint64_t per_expert = layer_bytes / static_cast<uint64_t>(m.moe.n_expert);
+      if (per_expert > 0)
+        cached = static_cast<int>(
+            std::min<uint64_t>(tier / per_expert,
+                               static_cast<uint64_t>(m.moe.n_expert)));
+    }
+    p.offload.experts_cached_est = cached;
+    p.notes.push_back("expert offload: device cache hot " + std::to_string(offload->hot_bytes >> 20) +
+                      " MiB + warm " + std::to_string(offload->warm_bytes >> 20) + " MiB ~ " +
+                      std::to_string(cached) + "/" + std::to_string(m.moe.n_expert) +
+                      " experts per layer resident; the rest stream over PCIe");
+  }
 
   const uint64_t usable = vram_total > vram_reserve ? vram_total - vram_reserve : 0;
   const uint64_t need_fixed = p.fixed_bytes + p.kv_bytes + p.workspace_bytes;

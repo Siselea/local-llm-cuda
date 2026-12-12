@@ -15,7 +15,7 @@ CXX=("$PY" -m ziglang c++)
 CPU_BASELINE=(-mcpu=x86_64_v3)
 
 mkdir -p build
-SRC="src/gguf.cpp src/st.cpp src/json_parse.cpp src/ir.cpp src/planner.cpp src/cuda.cpp src/cublas.cpp src/runner.cpp src/cpu_matvec.cpp src/qwen35.cpp src/config.cpp src/kernel_select.cpp src/tokenizer.cpp src/mtp.cpp src/sampler.cpp src/http_server.cpp src/model_scan.cpp src/serve.cpp"
+SRC="src/gguf.cpp src/st.cpp src/json_parse.cpp src/ir.cpp src/planner.cpp src/cuda.cpp src/cublas.cpp src/moe_offload.cpp src/runner.cpp src/cpu_matvec.cpp src/qwen35.cpp src/config.cpp src/kernel_select.cpp src/tokenizer.cpp src/mtp.cpp src/sampler.cpp src/http_server.cpp src/model_scan.cpp src/serve.cpp"
 
 build() {
   "${CXX[@]}" "${CPU_BASELINE[@]}" -std=c++17 -O2 -Wall -Iinclude $SRC "$1" -o "build/$2"
@@ -74,3 +74,4 @@ build tests/test_serve_auth.cpp test_serve_auth.exe
 build tests/test_fp16.cpp     test_fp16.exe
 build tests/test_loader_bounds.cpp test_loader_bounds.exe
 build tests/test_gguf_moe_offload.cpp test_gguf_moe_offload.exe
+build tests/test_moe_offload.cpp test_moe_offload.exe

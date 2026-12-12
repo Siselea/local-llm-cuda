@@ -28,6 +28,29 @@ namespace {
 // The single source of truth for the configuration surface.
 // key, env (legacy), cli, cli_takes_value, env_invert, type, default, min, max, help
 const OptionDef kDefs[] = {
+    // ---- t6: fused Q4_K_M kernels (q4km_kernels.h) + MoE expert offload (moe_offload.h) ----
+    {"q4km_decode", "ENGINE_Q4KM_DECODE", "no-q4km-decode", true, false, Type::Bool, "true",
+     0, 0,
+     "use the fused Q4_K decode GEMV kernel (q4km_gemv_decode) for Q4_K matvecs; "
+     "falls back to the baseline gemv_q4k when off or K is not a multiple of 256"},
+    {"q4km_prefill", "ENGINE_Q4KM_PREFILL", "q4km-prefill", true, false, Type::Bool, "false",
+     0, 0,
+     "use the fused Q4_K dequant+GEMM prefill kernel (q4km_gemm_prefill) instead of "
+     "dequant-to-f16 + cuBLAS; experimental, default off pending A/B on target models"},
+    {"moe_offload", "ENGINE_MOE_OFFLOAD", "no-moe-offload", true, false, Type::Bool, "false",
+     0, 0,
+     "register MoE expert host sources with the two-tier offload runtime (t5); "
+     "off by default: eager registration pins the full expert bytes host-side and OOMs "
+     "(cuMemAllocHost) on 20GB+ MoE models with 32GB RAM - see docs/reports/T7-BENCHMARK.md"},
+    {"moe_hot_mb", "ENGINE_MOE_HOT_MB", "moe-hot-mb", true, false, Type::Int, "384",
+     0, 8192,
+     "device bytes reserved for the hot expert tier of the offload cache"},
+    {"moe_warm_mb", "ENGINE_MOE_WARM_MB", "moe-warm-mb", true, false, Type::Int, "192",
+     0, 8192,
+     "device bytes reserved for the warm expert tier of the offload cache"},
+    {"moe_prefetch_depth", "ENGINE_MOE_PREFETCH_DEPTH", "moe-prefetch-depth", true, false,
+     Type::Int, "2", 0, 64,
+     "experts predicted per layer for prefetch by the offload runtime"},
     // ---------------- model / run shape ----------------
     {"model", "ENGINE_MODEL", "model", true, false, Type::String, "",
      0, 0, "model path (.gguf file or safetensors directory)"},
