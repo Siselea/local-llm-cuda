@@ -88,3 +88,4 @@ build tests/test_prop_moe_router.cpp test_prop_moe_router.exe
 build tests/test_prop_prefill_stream.cpp test_prop_prefill_stream.exe
 build tests/test_norm_resolve.cpp test_norm_resolve.exe
 build tests/test_ges_prototype.cpp test_ges_prototype.exe
+build tests/test_ges_rotation.cpp test_ges_rotation.exe
