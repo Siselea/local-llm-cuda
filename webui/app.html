@@ -288,7 +288,7 @@
   const apiModal=$("#api-modal"), confirmModal=$("#confirm-modal"), renameModal=$("#rename-modal"), toastEl=$("#toast");
 
   let sessions=[], activeId=null, settings={...DEFAULTS}, theme="auto", apiKey="";
-  let busy=false, controller=null, composing=false, follow=true, props=null, renderQueued=false;
+  let busy=false, requestSeq=0, activeRequest=null, composing=false, follow=true, props=null, renderQueued=false;
   let saveTimer=0, confirmFn=null, renameFn=null, toastTimer=0, userTouchedSettings=false;
 
   const uid = () => (crypto.randomUUID ? crypto.randomUUID() : "s-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,9));
@@ -301,12 +301,15 @@
   function save(key,v){ try { localStorage.setItem(key,JSON.stringify(v)); } catch(e){ console.warn(e); } }
 
   function normalizeSession(s){
+    const seen=new Set();
     return { id:String(s.id||uid()), title:String(s.title||"新对话").slice(0,100),
       createdAt:s.createdAt||now(), updatedAt:s.updatedAt||s.createdAt||now(),
-      messages:(Array.isArray(s.messages)?s.messages:[]).filter(m=>m&&m.role).map(m=>({
-        id:m.id||uid(), role:m.role, content:String(m.content||""), reasoning:String(m.reasoning||""),
-        stats:m.stats||null, error:m.error||null, stopped:!!m.stopped, createdAt:m.createdAt||now(),
-      })) };
+      messages:(Array.isArray(s.messages)?s.messages:[]).filter(m=>m&&m.role).map(m=>{
+        let id=m.id?String(m.id):""; if(!id||seen.has(id)) id=uid(); seen.add(id);
+        return { id, role:m.role, content:String(m.content||""), reasoning:String(m.reasoning||""),
+          stats:m.stats||null, error:m.error||null, stopped:!!m.stopped,
+          thinkOpen:!!m.thinkOpen, thinkTouched:!!m.thinkTouched, createdAt:m.createdAt||now() };
+      }) };
   }
   function loadState(){
     let all=load(K.sessions,[]); sessions=(Array.isArray(all)?all:[]).map(normalizeSession);
@@ -439,7 +442,6 @@
     const s=active();
     emptyEl.hidden=s.messages.length>0;
     messagesEl.innerHTML=s.messages.map(messageHtml).join("");
-    $$("details[data-think]",messagesEl).forEach((d,i)=>{const a=s.messages.filter(x=>x.role==="assistant")[i]; if(a&&a.thinkOpen)d.open=true;});
     updateHeader(); updateComposer(); if(follow) scrollToBottom(false); else bottomBtn.classList.add("show");
   }
   function renderSessions(){
@@ -534,17 +536,23 @@
     promptEl.value="";autoGrow();touch(s);persist(true);renderAll();follow=true;scrollToBottom(false);await generate(s);
   }
   async function generate(s){
-    const a={id:uid(),role:"assistant",content:"",reasoning:"",stats:null,error:null,stopped:false,streaming:true,thinkOpen:false,createdAt:now()};
-    s.messages.push(a);touch(s);busy=true;controller=new AbortController();updateComposer();renderAll();scrollToBottom(false);
+    // One request id per generation: late completions from an old request must
+    // never clear the busy/controller state that belongs to a newer request.
+    const rid=++requestSeq, ctrl=new AbortController();
+    activeRequest={id:rid,sessionId:s.id,controller:ctrl};
+    const isCurrent=()=>!!(activeRequest&&activeRequest.id===rid);
+    const a={id:uid(),role:"assistant",content:"",reasoning:"",stats:null,error:null,stopped:false,streaming:true,thinkOpen:false,thinkTouched:false,createdAt:now()};
+    s.messages.push(a);touch(s);busy=true;updateComposer();renderAll();scrollToBottom(false);
     let usage=null,timings=null;
     const done=()=>{
-      a.streaming=false;busy=false;controller=null;
+      a.streaming=false;
+      if(isCurrent()){busy=false;activeRequest=null;}
       if(a.error && !s.messages.some(m=>m.role==="system"&&m.content===a.error)) s.messages.push({id:uid(),role:"system",content:a.error,error:a.error,createdAt:now()});
       if(usage||timings){const pred=(usage&&(usage.completion_tokens||usage.predicted_tokens))||0;const ms=(timings&&(timings.predicted_ms||timings.decode_ms))||0;let tps=(timings&&(timings.predicted_per_second||timings.decode_tps))||0;if(!tps&&ms&&pred)tps=pred/(ms/1000);a.stats={total_tokens:usage&&(usage.total_tokens||(usage.prompt_tokens||0)+(usage.completion_tokens||0))||null,prompt_tokens:usage&&usage.prompt_tokens||null,predicted_tokens:pred||null,decode_tps:tps||null};}
       touch(s);persist(true);renderAll();
     };
     try{
-      const r=await fetch("v1/chat/completions",{method:"POST",headers:headers(),body:JSON.stringify(bodyFor(s)),signal:controller.signal});
+      const r=await fetch("v1/chat/completions",{method:"POST",headers:headers(),body:JSON.stringify(bodyFor(s)),signal:ctrl.signal});
       if(!r.ok){ if(r.status===401){showApiModal();throw new Error("401：需要 API Key");} const detail=await errorText(r); throw new Error("HTTP "+r.status+(detail?("："+detail):"")); }
       if(!r.body) throw new Error("浏览器不支持流式读取");
       const reader=r.body.getReader(), dec=new TextDecoder("utf-8"); let buf="", stop=false;
@@ -561,8 +569,8 @@
             if(obj.usage)usage=obj.usage; if(obj.timings)timings=obj.timings;
             const ch=obj.choices&&obj.choices[0]; if(!ch)continue;
             const d=ch.delta||{};
-            if(d.reasoning_content){a.reasoning+=d.reasoning_content;a.thinkOpen=true;}
-            if(typeof d.content==="string"&&d.content.length){a.content+=d.content;const m=a.content.match(/<think\b[^>]*>([\s\S]*)$/i);if(m&&!/<\/think>/i.test(m[1]))a.thinkOpen=true;}
+            if(d.reasoning_content){a.reasoning+=d.reasoning_content;if(!a.thinkTouched)a.thinkOpen=true;}
+            if(typeof d.content==="string"&&d.content.length){a.content+=d.content;const m=a.content.match(/<think\b[^>]*>([\s\S]*)$/i);if(m&&!/<\/think>/i.test(m[1])&&!a.thinkTouched)a.thinkOpen=true;}
             schedule();
           }
           if(stop)break;
@@ -574,7 +582,11 @@
       else if(!a.error)a.error=(e&&e.message)||String(e);
     }finally{ done(); }
   }
-  function stopGen(){ if(controller){controller.abort();controller=null;} busy=false; updateComposer(); stopBtn.hidden=true; renderAll(); toast("已停止生成"); }
+  function stopGen(){
+    const req=activeRequest;               // only the request that is current right now
+    if(req){ activeRequest=null; try{req.controller.abort();}catch{} }
+    busy=false; updateComposer(); stopBtn.hidden=true; renderAll(); toast("已停止生成");
+  }
   function findLastUser(s){for(let i=s.messages.length-1;i>=0;i--)if(s.messages[i].role==="user")return i;return -1;}
   function regen(){
     const s=active(); if(busy)return; const i=findLastUser(s); if(i<0)return;
@@ -652,7 +664,7 @@
       if(btn.matches("[data-copy-code]")){const code=btn.closest(".codeblock").querySelector("pre code");copy(code.textContent).then(ok=>toast(ok?"已复制代码":"复制失败"));return;}
       if(btn.matches("summary")){return;}
     });
-    messagesEl.addEventListener("toggle",e=>{const d=e.target.closest("[data-think]");if(!d)return;const article=d.closest("[data-message-id]");if(!article)return;const m=active().messages.find(x=>x.id===article.dataset.messageId);if(m){m.thinkOpen=d.open;persist();}},true);
+    messagesEl.addEventListener("toggle",e=>{const d=e.target.closest("[data-think]");if(!d)return;const article=d.closest("[data-message-id]");if(!article)return;const m=active().messages.find(x=>x.id===article.dataset.messageId);if(m){m.thinkOpen=d.open;m.thinkTouched=true;persist();}},true);
     document.addEventListener("keydown",e=>{
       const mod=e.metaKey||e.ctrlKey;
       if(mod&&e.key.toLowerCase()==="k"){e.preventDefault();if(busy)stopGen();createSession(true);}

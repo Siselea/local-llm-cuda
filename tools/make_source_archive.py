@@ -35,6 +35,14 @@ REQUIRED_ROOT_FILES = [
     "THIRD-PARTY.md",
     "engine.cfg.example",
 ]
+# Chat UI files the binary references: a source archive without them builds fine but
+# `engine serve --webui ours|llama` would fail at startup (v0.1.14: no silent fallback).
+REQUIRED_UI_FILES = [
+    "webui/app.html",
+    "webui/index.html",
+    "webui/LICENSE.llama.cpp.txt",
+    "webui/README-APP.md",
+]
 # Whole trees that belong in a source release.
 INCLUDE_DIRS = ["src", "include", "tests", "tools", "pyref", "docs", ".github", "webui"]
 # Never pack these, even inside included trees.
@@ -78,6 +86,11 @@ def collect(root: Path) -> list[Path]:
             print(f"ERROR: required root file missing: {f}", file=sys.stderr)
             sys.exit(2)
         files.append(Path(f))
+    for f in REQUIRED_UI_FILES:
+        p = root / f
+        if not p.is_file() or p.stat().st_size == 0:
+            print(f"ERROR: required webui file missing or empty: {f}", file=sys.stderr)
+            sys.exit(2)
     for d in INCLUDE_DIRS:
         base = root / d
         if not base.exists():
@@ -124,6 +137,12 @@ def main() -> int:
         print(f"ERROR: archive still contains debris: {bad[:5]}", file=sys.stderr)
         return 3
     print("clean: no backups, no __pycache__")
+    names = set(zipfile.ZipFile(out).namelist())
+    missing_ui = [f for f in REQUIRED_UI_FILES if f"{name}/{f}" not in names]
+    if missing_ui:
+        print(f"ERROR: archive is missing required webui files: {missing_ui}", file=sys.stderr)
+        return 3
+    print("webui: app.html + index.html + license present")
     return 0
 
 

@@ -7,12 +7,51 @@
 
 ### 新增
 
+- **`cuda-check` + Windows CUDA 依赖预检**（`include/engine/cuda_precheck.h` /
+  `src/cuda_precheck.cpp`）：不 `cuInit`、不分配显存，只读检查 NVIDIA 驱动（版本 ≥ 527.41）、
+  NVRTC、同目录的 builtins、cuBLAS、cuBLAS Lt 与可选 cudart；逐项给出状态、路径、版本、
+  Win32 错误码（126/127/193）与安装建议，`--json` 可机读。候选 DLL 先做 PE 校验（x64 位数、
+  CUDA 12 版本、导出符号），不兼容的候选跳过不加载；带 `builtins` 版本不一致检测。
+  `cuda::init()` / `cublas::init()` 在实际加载前先跑同一份预检，失败抛出可读错误
+  （`run`/`serve` 打印后退出码 3），不再裸 `LoadLibrary` 失败。新增
+  `tests/test_cuda_precheck.cpp`（81 checks）并入 `build.sh`。README §1.1 记录用法。
+  实测：本机 `cuda-check` 全绿（driver 621.47 / API 13.5、NVRTC 12.9.86 + builtins 129、
+  cuBLAS 12.9.2、cuBLAS Lt 12.9.2、cudart 12.9.79 可选）；把 PATH/用户目录屏蔽并在
+  `DSH_NVRTC_PATH`/`DSH_CUBLAS_DIR` 放入伪造 DLL 与不存在路径后，`cuda-check` 退出码 1、
+  `run` 退出码 3 并打印缺失/不兼容组件与修复建议。
+
 - **属性测试 I11/I13**：`tests/test_prop_moe_router.cpp`（专家路由容量 + device/host top-k 一致性，
   168 组 / 342 checks，种子 0x51D11）与 `tests/test_prop_prefill_stream.cpp`（分块 prefill 等价性，
   f32/Q8_0/Q4_0 × 4 种切分，720 checks，种子 0x5EA11）。两者已接入 `build.sh`，默认种子与额外种子均绿。
 
 ### 修复
 
+- **WebUI 思考块状态恢复与稳定消息 ID**（`webui/app.html`）：会话消息现在持久化
+  `thinkOpen` / `thinkTouched`，`normalizeSession` 为缺失或重复的 message id 重新分配
+  稳定 id；`renderMessages` 不再按“第几个助手消息”的下标去对齐 `<details data-think>`，改为
+  每条消息按自己的 id / `thinkOpen` 渲染。刷新、切换/切回会话、编辑保存截断、重新生成后，
+  各条思考块的开合状态跟随消息本身；流式 `reasoning_content`/`<think>` 只自动展开用户
+  未手动操作过的块（手动收起后不再被后续推理重新弹开）；details toggle 写回
+  `thinkOpen` + `thinkTouched`。新增 `tools/webui_state_race_check.py`（headless Edge/CDP +
+  本地 mock engine，无需 GPU）：Task3 34 项断言全绿（含切换/删除会话、编辑截断删除后续消息）。
+- **WebUI HTTP 请求取消竞态**（`webui/app.html`）：用单调 `requestSeq` +
+  `activeRequest {id, sessionId, controller}` 取代单个 `controller` 全局。`generate()` 的
+  `finally` 只有在自己仍是 `activeRequest` 时才清 `busy`/`activeRequest`；`stopGen()` 只取走并
+  abort 当前请求，`busy=false`、隐藏停止按钮、恢复输入框。旧请求的迟到 `finally`
+  不再清掉新请求的 busy/controller，Stop 只取消当前请求。`webui_state_race_check.py`
+  Task4 15 项断言全绿（同任务内 stop+send 竞态探针、HTTP 500 错误后恢复、竞态后再次 Stop、
+  mock 侧观察到 abort）。
+
+- **WebUI 文件与发行包一致性**：`webui/index.html`（llama.cpp 官方单文件 UI，tag b6000，MIT，
+  4,413,949 B）及 `webui/LICENSE.llama.cpp.txt` 现在随仓库/源码包一起提供，`--webui llama`
+  不再需要先 `fetch_webui.py`；`tools/make_source_archive.py` 把 `webui/app.html` /
+  `webui/index.html` / 许可证列为缺失即失败的必需文件。
+  `--webui ours|llama` 缺文件或不可读、`ENGINE_WEBUI_FILE` 不可读、未知 `--webui` 取值，
+  现在都会在加载模型前打印 `[serve] ERROR: ...`（尝试路径 + 修复建议）并以退出码 1 结束，
+  不再静默回退到内置极简页；只有显式 `--webui builtin` 才使用内置页。选择逻辑抽到
+  `src/webui_select.cpp`（`include/engine/webui_select.h`），新增
+  `tests/test_webui_select.cpp`（51 checks）；README / docs/WEBUI.md / docs/SERVE.md /
+  THIRD-PARTY.md 的说明与发行内容对齐；`webui/README-APP.md` 同步。
 - **最终 norm 解析可诊断**：`DenseRunner::load_weights()` 不再硬编码 `output_norm.weight`，改用
   `include/engine/norm_resolve.h`（候选序 + hidden 形状校验 + 全局 norm 兜底 + 歧义报告）。
   真实 `qwen4exp` 文件仍会正确拒绝加载（其唯一全局 norm `output_hc_norm.weight` 是

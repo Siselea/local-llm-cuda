@@ -23,6 +23,7 @@
 
 #include "engine/config.h"
 #include "engine/cuda.h"
+#include "engine/cuda_precheck.h"
 #include "engine/gguf.h"
 #include "engine/ir.h"
 #include "engine/json.h"
@@ -548,6 +549,9 @@ void usage() {
                "                                 full-disk scan of all fixed/removable drives;\n"
                "                                 writes engine-models-cache.json (default: read cache)\n"
                "  models --no-scan --model-dir DIR only the explicitly given directories\n"
+               "  cuda-check [--json]            Windows x64 CUDA dependency pre-check: NVIDIA driver,\n"
+               "                                 NVRTC (+ builtins), cuBLAS (+ cublasLt), optional CUDA\n"
+               "                                 Runtime; reports missing DLL, Win32 error code and fix\n"
                "\n"
                "global options (any command, see also --help):\n"
                "  --config <file>   key = value config file (cli > config > env > default)\n"
@@ -580,7 +584,8 @@ void usage() {
                "               --pick N           use model #N from `engine models`\n"
                "               --open-browser     open the chat UI once the server is ready\n"
                "               --api-key <token>  require Bearer/X-API-Key from non-loopback clients\n"
-               "               --webui <ours|llama|builtin>  chat UI at / (default ours: webui/app.html)\n"
+               "               --webui <ours|llama|builtin>  chat UI at / (default ours: webui/app.html;\n"
+               "                                  llama: webui/index.html; missing file = startup error)\n"
                "               --require-auth-for-loopback  also require it for loopback (health exempt)\n"
                "               --default-max-tokens / --default-temperature / --default-p\n"
                "               --default-top-k / --default-repeat-penalty\n");
@@ -1106,6 +1111,7 @@ int main(int argc, char** argv) {
   bool with_tensors = true, force = false;
   bool n_given = false, vram_given = false;
   bool models_json = false, plain_out = false, tsv_out = false, open_browser = false;
+  bool cuda_check_json = false;
   bool models_refresh = false, models_no_scan = false, models_progress = false;
   int scan_depth = 7;
   long long scan_min_size_mb = 100;
@@ -1139,6 +1145,7 @@ int main(int argc, char** argv) {
         // flags; with --print-config it selects the schema JSON.
         if (cmd == "models") models_json = true;
         else if (cmd == "info") info_json = true;
+        else if (cmd == "cuda-check") cuda_check_json = true;
         else if (wants_print_config) schema_json = true;
         else json_out = need("--json");
       }
@@ -1231,6 +1238,17 @@ int main(int argc, char** argv) {
       if (scan_min_size_mb < 0) scan_min_size_mb = 0;
       sopts.min_size_bytes = static_cast<uint64_t>(scan_min_size_mb) << 20;
       return cmd_models(models_json, plain_out, tsv_out, sopts);
+    }
+
+    // `cuda-check` needs no model: validate the CUDA DLLs without allocating a
+    // GPU context and report what is missing / incompatible and how to fix it.
+    if (cmd == "cuda-check") {
+      const engine::cuda_precheck::Report report = engine::cuda_precheck::check();
+      if (cuda_check_json)
+        std::fputs(engine::cuda_precheck::to_json(report).c_str(), stdout);
+      else
+        std::fputs(engine::cuda_precheck::to_text(report).c_str(), stdout);
+      return report.ok ? 0 : 1;
     }
 
     std::string path = cfg.get_string("model");

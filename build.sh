@@ -15,10 +15,10 @@ CXX=("$PY" -m ziglang c++)
 CPU_BASELINE=(-mcpu=x86_64_v3)
 
 mkdir -p build
-SRC="src/gguf.cpp src/st.cpp src/json_parse.cpp src/ir.cpp src/planner.cpp src/cuda.cpp src/cublas.cpp src/moe_offload.cpp src/runner.cpp src/cpu_matvec.cpp src/qwen35.cpp src/config.cpp src/kernel_select.cpp src/tokenizer.cpp src/mtp.cpp src/sampler.cpp src/http_server.cpp src/model_scan.cpp src/serve.cpp"
+SRC="src/gguf.cpp src/st.cpp src/json_parse.cpp src/ir.cpp src/planner.cpp src/cuda.cpp src/cuda_precheck.cpp src/cublas.cpp src/moe_offload.cpp src/runner.cpp src/cpu_matvec.cpp src/qwen35.cpp src/config.cpp src/kernel_select.cpp src/tokenizer.cpp src/mtp.cpp src/sampler.cpp src/http_server.cpp src/model_scan.cpp src/serve.cpp src/webui_select.cpp"
 
 build() {
-  "${CXX[@]}" "${CPU_BASELINE[@]}" -std=c++17 -O2 -Wall -Iinclude $SRC "$1" -o "build/$2"
+  "${CXX[@]}" "${CPU_BASELINE[@]}" -std=c++17 -O2 -Wall -Iinclude $SRC "$1" -o "build/$2" -lversion
   echo "built build/$2"
 }
 
@@ -89,3 +89,5 @@ build tests/test_prop_prefill_stream.cpp test_prop_prefill_stream.exe
 build tests/test_norm_resolve.cpp test_norm_resolve.exe
 build tests/test_ges_prototype.cpp test_ges_prototype.exe
 build tests/test_ges_rotation.cpp test_ges_rotation.exe
+build tests/test_webui_select.cpp test_webui_select.exe
+build tests/test_cuda_precheck.cpp test_cuda_precheck.exe

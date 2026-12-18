@@ -47,6 +47,7 @@
 | [THREAD-AFFINITY-REPORT.md](THREAD-AFFINITY-REPORT.md) | 线程数 × SMT 成对绑核 — 实测报告（THREAD-AFFINITY） | 12 线程 SMT 成对绑核 vs 9 线程：CPU 专家层 +8–12%，及 8×2 配置扫描。 |
 | [MOE-GAP-REPORT.md](MOE-GAP-REPORT.md) | 35B MoE decode 与 llama.cpp 差距 — 取证报告（MOE-GAP） | 同模型同 GPU 层数下，llama.cpp 与自研引擎 decode 差距的逐层归因。 |
 | [T7-BENCHMARK.md](T7-BENCHMARK.md) | T7 — 目标机型基准与验证（2026-12-12） | 三目标判定：Qwen4-35B no-go（缺 `output_norm.weight`）、gpt-oss-20b no-go（MXFP4 专家）、Huihui-35B-A3B GO；decode q4km 无差异（44.63 vs 44.77 ms/token）、融合 prefill 慢 25%、`moe_offload` 全注册 13.8 GiB 装载 OOM。 |
+| [V0114-FIVE-FIXES.md](V0114-FIVE-FIXES.md) | v0.1.14 五项缺陷修复报告（2026-12-18） | WebUI 文件/发行包一致性（随库 index.html + 严格选择器 + 归档校验）、`cuda-check` Windows 依赖预检、Thinking 状态恢复与稳定消息 ID、HTTP 取消竞态（请求 ID 生命周期）、测试接线；单测 51+81 checks、headless Edge 49/49、真机 e2e 27 PASS。 |
 
 ## 已清理 / removed during repository cleanup
 

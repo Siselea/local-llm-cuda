@@ -1,5 +1,6 @@
 #include "engine/cuda.h"
 #include "engine/config.h"
+#include "engine/cuda_precheck.h"
 #include "engine/dll_search.h"
 
 #include <windows.h>
@@ -106,29 +107,14 @@ CUdevice g_device = -1;
 DeviceInfo g_info;
 bool g_ready = false;
 
-// Ordered candidates for nvrtc64_120_0.dll.  Kept as paths (not just dirs) so the
-// final error can list exactly what was tried; load_nvrtc() registers each
-// candidate's directory before LoadLibrary so nvrtc's own nvrtc-builtins DLL is
-// found as well.
-std::vector<std::string> nvrtc_candidates() {
-  namespace ds = engine::dll_search;
-  const std::string dll = "nvrtc64_120_0.dll";
-  std::vector<std::string> out;
-  auto add = [&](const std::string& path) {
-    if (path.empty()) return;
-    if (std::find(out.begin(), out.end(), path) == out.end()) out.push_back(path);
-  };
-  // 1) explicit config key / env (config maps DSH_NVRTC_PATH to nvrtc_path).
-  add(ds::dll_path(engine::config::get_string("nvrtc_path"), dll));
-  if (const char* env = std::getenv("DSH_NVRTC_PATH"))
-    if (*env) add(ds::dll_path(env, dll));
-  // 2) next to engine.exe / launcher.exe (portable drop-in install).
-  add(ds::dll_path(ds::exe_dir(), dll));
-  // 3) a CUDA Toolkit install (CUDA_PATH / CUDA_HOME bin).
-  for (const std::string& dir : ds::cuda_bin_dirs()) add(ds::dll_path(dir, dll));
-  // 4) pip nvidia-cuda-nvrtc-cu12 wheel under %LOCALAPPDATA%/%USERPROFILE%.
-  for (const std::string& dir : ds::pip_nvidia_bin_dirs("cuda_nvrtc", "bin"))
-    add(ds::dll_path(dir, dll));
+std::wstring widen_path(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()),
+                              nullptr, 0);
+  if (n <= 0) return std::wstring(s.begin(), s.end());
+  std::wstring out(static_cast<size_t>(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), static_cast<int>(s.size()),
+                      &out[0], n);
   return out;
 }
 
@@ -153,10 +139,14 @@ void check(CUresult r, const char* what) {
                            ", " + name + ")");
 }
 
-void load_driver() {
-  g_driver.lib = LoadLibraryA("nvcuda.dll");
-  if (!g_driver.lib)
-    throw std::runtime_error("nvcuda.dll not found: is the NVIDIA driver installed?");
+void load_driver(const std::string& path) {
+  const std::wstring wpath = widen_path(path);
+  g_driver.lib = LoadLibraryExW(wpath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  if (!g_driver.lib) {
+    const unsigned long e = static_cast<unsigned long>(GetLastError());
+    throw std::runtime_error("nvcuda.dll load failed (Win32 error " + std::to_string(e) + "): " +
+                             path);
+  }
   g_driver.bind(g_driver.Init, "cuInit");
   g_driver.bind(g_driver.DriverGetVersion, "cuDriverGetVersion");
   g_driver.bind(g_driver.DeviceGet, "cuDeviceGet");
@@ -230,36 +220,22 @@ void load_driver() {
   require(g_driver.MemcpyDtoH != nullptr, "cuMemcpyDtoH_v2");
 }
 
-void load_nvrtc() {
-  const std::vector<std::string> candidates = nvrtc_candidates();
+void load_nvrtc(const std::string& path) {
   // nvrtc loads nvrtc-builtins64_*.dll at compile time via its own loader, which
-  // uses the process search path — so register each candidate directory before
-  // trying to load it.
-  for (const std::string& path : candidates) {
-    const std::string dir = engine::dll_search::parent_dir(path);
-    SetDllDirectoryA(dir.empty() ? "." : dir.c_str());
-    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
-    if (!dir.empty()) {
-      std::wstring wdir(dir.begin(), dir.end());
-      AddDllDirectory(wdir.c_str());
-    }
-    g_nvrtc.lib = LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (g_nvrtc.lib) break;
+  // uses the process search path — so register the (pre-check selected) candidate
+  // directory before loading.  The file was validated by cuda_precheck::check().
+  const std::string dir = engine::dll_search::parent_dir(path);
+  SetDllDirectoryA(dir.empty() ? "." : dir.c_str());
+  SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
+  if (!dir.empty()) {
+    const std::wstring wdir = widen_path(dir);
+    AddDllDirectory(wdir.c_str());
   }
-  // 5) Last resort: let Windows search PATH (works when the user put the CUDA
-  //    bin directory on PATH, e.g. a normal CUDA Toolkit install).
-  if (!g_nvrtc.lib) g_nvrtc.lib = LoadLibraryA("nvrtc64_120_0.dll");
+  g_nvrtc.lib = LoadLibraryExW(widen_path(path).c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
   if (!g_nvrtc.lib) {
-    std::string msg =
-        "nvrtc64_120_0.dll not found.\n"
-        "Install the pip wheel (nvidia-cuda-nvrtc-cu12) or a CUDA Toolkit, or point the "
-        "engine at the DLL explicitly:\n"
-        "  engine.exe ... --nvrtc-path <full path to nvrtc64_120_0.dll>\n"
-        "  set DSH_NVRTC_PATH=<full path to nvrtc64_120_0.dll>\n"
-        "Tried:";
-    msg += engine::dll_search::join_lines(candidates);
-    msg += "\n  - nvrtc64_120_0.dll from PATH";
-    throw std::runtime_error(msg);
+    const unsigned long e = static_cast<unsigned long>(GetLastError());
+    throw std::runtime_error("nvrtc64_120_0.dll load failed (Win32 error " +
+                             std::to_string(e) + "): " + path);
   }
   auto bind = [&](auto& fn, const char* name) {
     fn = reinterpret_cast<std::decay_t<decltype(fn)>>(GetProcAddress(g_nvrtc.lib, name));
@@ -287,7 +263,12 @@ std::string nvrtc_log(nvrtcProgram prog) {
 
 void init() {
   if (g_ready) return;
-  load_driver();
+  // Validate driver / NVRTC / cuBLAS / cudart BEFORE loading anything.  A missing
+  // DLL carries its Win32 error code and an install hint; a DLL of the wrong
+  // architecture or CUDA major version is rejected and never loaded.
+  const engine::cuda_precheck::Report pre = engine::cuda_precheck::check();
+  if (!pre.ok) throw std::runtime_error(engine::cuda_precheck::fatal_message(pre));
+  load_driver(pre.selected_path("driver"));
   check(g_driver.Init(0), "cuInit");
   const int64_t dev_index = engine::config::get_int("device");
   CUdevice dev = 0;
@@ -318,7 +299,7 @@ void init() {
   g_info.mem_total = total;
   check(g_driver.DriverGetVersion(&g_info.driver_version), "cuDriverGetVersion");
   g_info.runtime_version = 12090;
-  load_nvrtc();
+  load_nvrtc(pre.selected_path("nvrtc"));
   g_ready = true;
 }
 

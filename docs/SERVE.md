@@ -44,10 +44,10 @@ prompt=N gen=M ... ms (prefill ..., decode ..., tok/s)`。
 浏览器直接打开 `http://127.0.0.1:7030/` 即可聊天。UI 加载顺序（`--webui ours|llama|builtin`）：
 
 1. **`webui/app.html`（自研对话页，默认 `--webui ours`）**；
-2. `webui/index.html`（llama.cpp 官方单文件 webui，`--webui llama`；MIT，源码构建可用
-   `tools/fetch_webui.sh` 获取）；
-3. 编进 exe 的**极简备用页**（`--webui builtin`，无 CDN、离线可用；文件缺失时也会回退到这里
-   并打印 WARN）。
+2. `webui/index.html`（llama.cpp 官方单文件 webui，`--webui llama`；MIT，随仓库/发行包提供）；
+3. 编进 exe 的**极简备用页**（`--webui builtin`，无 CDN、离线可用；**仅**显式选择时使用）。
+
+`ours`/`llama` 的文件缺失或不可读时 serve 会直接报错退出（不再回退内置页），详见 §5.14。
 
 启动日志会打印实际选择：`[serve] webui      : app.html (ours)` /
 `index.html (llama.cpp)` / `built-in minimal`。详见 §5.14。
@@ -572,13 +572,17 @@ curl -H "X-API-Key: <token>"             http://127.0.0.1:7030/v1/models
 
 | 值 | 服务内容 | 缺失时 |
 |---|---|---|
-| `ours`（默认） | `webui/app.html`（自研对话页） | 回退**内置极简页** + `[serve] WARN` |
-| `llama` | `webui/index.html`（llama.cpp 官方 UI） | 回退内置极简页 + WARN |
-| `builtin` | 编进 `engine.exe` 的极简页（`kIndexHtml`） | 不会缺失 |
+| `ours`（默认） | `webui/app.html`（自研对话页） | **启动错误**（退出码 1，`[serve] ERROR: ...`），不再回退 |
+| `llama` | `webui/index.html`（llama.cpp 官方 UI，随仓库/发行包提供） | **启动错误**（退出码 1），不再回退 |
+| `builtin` | 编进 `engine.exe` 的极简页（`kIndexHtml`） | 不会缺失（唯一使用内置页的方式） |
 
 - 查找路径：exe 同目录 `webui/<file>`、其父目录（源码树 repo 根 `webui/<file>`）、cwd
   `webui/<file>`；`ENGINE_WEBUI_FILE` 可覆盖文件路径（测试/自定义构建；`builtin` 模式忽略）。
 - **启动日志**始终打印实际选择（`[serve] webui      : app.html (ours)` 等），便于 UI/运维确认。
+- v0.1.14：`ours`/`llama` 文件缺失或不可读、`ENGINE_WEBUI_FILE` 不可读、或 `--webui` 取值未知时，
+  serve 在加载模型前打印 `[serve] ERROR: ...`（含尝试过的路径与修复建议）并以退出码 1 结束，
+  不再静默回退到内置极简页（以前只打 `[serve] WARN`）。选择逻辑在 `src/webui_select.cpp`，
+  单测 `tests/test_webui_select.cpp`。
 - UI 依赖的 API 元数据（本次补齐/确认，均为**增量字段**，不破坏既有契约）：
   - `/props`：`model`、`model_name`、`n_ctx`、`n_ctx_actual`、`n_ctx_requested`、
     `default_generation_settings{n_predict,temperature,top_p,top_k,repeat_penalty}`、
@@ -602,4 +606,8 @@ ENGINE_BIN=build/engine.exe MODEL_DIR=<models> bash tools/verify_serve.sh   # �
 
 实测（2026-12-05，0.5B）：`ours` 返回 app.html 占位内容、日志 `app.html (ours)`；
 `--webui llama` 返回 index.html 占位、日志 `index.html (llama.cpp)`；`--webui builtin`
-返回内置页；app.html 缺失时回退 builtin 且有 WARN；`verify_serve.sh` 22/22 GREEN。
+返回内置页；`verify_serve.sh` 22/22 GREEN。
+
+v0.1.14 更新：app.html/index.html 缺失、`ENGINE_WEBUI_FILE` 不可读、未知 `--webui` 均改为
+**加载模型前报错退出（exit 1）**，由 `tests/test_webui_select.cpp`（51 checks）覆盖；
+`webui/index.html`（llama.cpp b6000）已随仓库提供，`--webui llama` 无需先 fetch。

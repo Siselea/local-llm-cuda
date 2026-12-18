@@ -16,6 +16,19 @@ bash build.sh
 只调静态布局时，也可以用任意静态服务器打开 `webui/app.html`；此时 `/props`、`/health`、
 `/v1/chat/completions` 会失败，但页面结构、主题、设置、Markdown 渲染仍可检查。
 
+## 同目录的其他 UI 文件
+
+| 文件 | 用途 |
+|---|---|
+| `app.html` | 本页（`--webui ours`，默认） |
+| `index.html` | llama.cpp 官方单文件 UI（tag b6000，MIT，`--webui llama`） |
+| `LICENSE.llama.cpp.txt` | 上述官方 UI 的 MIT 许可证 |
+| `README-APP.md` | 本说明 |
+
+部署时请保持整个 `webui/` 目录与 `engine.exe` 原有相对位置（exe 同目录、其上级目录或 cwd）。
+`--webui ours` 缺少 `app.html`、`--webui llama` 缺少 `index.html` 时，serve 会在加载模型前
+报错退出（exit 1），**不会**静默改用内置极简页；内置页只能用 `--webui builtin` 显式选择。
+
 ## 开发约定
 
 - 不要引入 CDN、外部字体、构建工具或 `npm` 依赖；文件必须能直接从磁盘打开（静态部分）。
@@ -32,6 +45,16 @@ python tools/webui_e2e.py \
 
 截图输出到 `docs/images/webui-light.png` / `webui-dark.png`；报告在
 `build/logs/webui-e2e/*/e2e_report.json`。
+
+无需模型/GPU 的状态与取消竞态回归（自带 mock engine）：
+
+```bash
+python tools/webui_state_race_check.py
+```
+
+覆盖思考块 `thinkOpen`/`thinkTouched` 在刷新、会话切换、编辑截断、重新生成后的恢复
+（message id 缺失/重复自动迁移，DOM 按 `data-message-id` 关联）；以及 `requestSeq` +
+`activeRequest` 下的 stop+send 竞态、HTTP 500 后恢复和 Stop 只取消当前请求。
 
 ## 浏览器要求
 

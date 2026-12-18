@@ -14,6 +14,7 @@
 #include "engine/config.h"
 #include "engine/serve.h"
 #include "engine/serve_guard.h"
+#include "engine/webui_select.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2121,111 +2122,49 @@ std::string module_dir() {
 #endif
 }
 
-std::string read_file_bytes(const std::string& path) {
-  std::FILE* f = std::fopen(path.c_str(), "rb");
-  if (f == nullptr) return std::string();
-  std::string out;
-  char buf[1 << 16];
-  size_t n = 0;
-  while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-  std::fclose(f);
-  return out;
-}
-
-// Chat UI selection (task 2026-12-05: replace the llama.cpp webui with our own).
+// Chat UI selection (see engine/webui_select.h for the rules and why a missing
+// file is a hard error rather than a silent fallback).
 //
-// Priority:
-//   1. webui/app.html     - our UI (default --webui ours)
-//   2. webui/index.html   - llama.cpp single-file webui (--webui llama, legacy installs)
-//   3. kIndexHtml         - minimal page compiled into engine.exe (always available)
-//
-// The UI file is loaded once at startup so the log says exactly which one is served.
-// ENGINE_WEBUI_FILE overrides the file path for tests/custom builds (except for an
-// explicit --webui builtin).  Missing files fall back to the built-in page with a WARN
-// so `engine serve` never serves a blank tab.
-struct WebuiSelection {
-  std::string html;   // empty => use kIndexHtml
-  std::string label;  // "app.html (ours)" / "index.html (llama.cpp)" / "built-in minimal"
-  std::string file;
-};
-
-WebuiSelection& webui_selection() {
-  static WebuiSelection sel;
+// The UI file is loaded once at startup so the log says exactly which one is
+// served.  ENGINE_WEBUI_FILE overrides the file for ours/llama (tests, custom
+// builds); an unreadable override is an error, not a warning.
+engine::webui::Selection& webui_selection() {
+  static engine::webui::Selection sel;
   return sel;
 }
 
 // Read webui/<name> from the exe dir, its parent (repo root) or the cwd.
-std::string webui_read_file(const std::string& name, std::string* found_path) {
-  std::vector<std::string> candidates;
+std::vector<std::string> webui_search_dirs() {
+  std::vector<std::string> dirs;
   const std::string dir = module_dir();
   if (!dir.empty()) {
-    candidates.push_back(dir + "/webui/" + name);
-    candidates.push_back(dir + "/../webui/" + name);
+    dirs.push_back(dir + "\\webui");
+    dirs.push_back(dir + "\\..\\webui");
   }
-  candidates.push_back("webui/" + name);
-  for (const std::string& path : candidates) {
-    std::string body = read_file_bytes(path);
-    if (!body.empty()) {
-      if (found_path) *found_path = path;
-      return body;
-    }
-  }
-  return std::string();
+  dirs.push_back("webui");
+  return dirs;
 }
 
-void init_webui(const std::string& requested_mode) {
-  WebuiSelection& sel = webui_selection();
-  if (!sel.label.empty()) return;  // startup retries reuse the same process
+// Returns false and fills *error with a complete user-facing message when the
+// requested UI cannot be served.  The caller reports the error and exits before
+// loading the model.
+bool init_webui(const std::string& requested_mode, std::string* error) {
+  engine::webui::Selection& sel = webui_selection();
+  if (!sel.label.empty()) return true;  // startup retries reuse the same process
 
-  std::string mode = requested_mode.empty() ? "ours" : requested_mode;
-  if (mode != "ours" && mode != "llama" && mode != "builtin") {
-    std::fprintf(stderr,
-                 "[serve] WARN: unknown --webui '%s' (expected ours|llama|builtin); using ours\n",
-                 mode.c_str());
-    mode = "ours";
+  const char* override_env = std::getenv("ENGINE_WEBUI_FILE");
+  const std::string override_file =
+      override_env != nullptr && *override_env != '\0' ? override_env : std::string();
+  engine::webui::Result result =
+      engine::webui::select_ui(requested_mode, override_file, webui_search_dirs());
+  if (!result.ok) {
+    if (error) *error = result.error;
+    return false;
   }
-
-  const char* override_path = std::getenv("ENGINE_WEBUI_FILE");
-  if (override_path != nullptr && *override_path != '\0' && mode != "builtin") {
-    sel.html = read_file_bytes(override_path);
-    if (!sel.html.empty()) {
-      sel.label = "custom file (ENGINE_WEBUI_FILE)";
-      sel.file = override_path;
-      std::printf("[serve] webui      : %s [%s, %zu bytes]\n", sel.label.c_str(),
-                  sel.file.c_str(), sel.html.size());
-      std::fflush(stdout);
-      return;
-    }
-    std::fprintf(stderr,
-                 "[serve] WARN: ENGINE_WEBUI_FILE '%s' is not readable; ignoring\n",
-                 override_path);
-  }
-
-  if (mode == "builtin") {
-    sel.label = "built-in minimal";
-  } else if (mode == "ours") {
-    sel.html = webui_read_file("app.html", &sel.file);
-    if (!sel.html.empty()) {
-      sel.label = "app.html (ours)";
-    } else {
-      std::fprintf(stderr,
-                   "[serve] WARN: webui/app.html not found; serving the built-in minimal page\n");
-      sel.label = "built-in minimal";
-    }
-  } else {  // llama
-    sel.html = webui_read_file("index.html", &sel.file);
-    if (!sel.html.empty()) {
-      sel.label = "index.html (llama.cpp)";
-    } else {
-      std::fprintf(stderr,
-                   "[serve] WARN: webui/index.html not found; serving the built-in minimal page\n");
-      sel.label = "built-in minimal";
-    }
-  }
-  std::printf("[serve] webui      : %s", sel.label.c_str());
-  if (!sel.file.empty()) std::printf(" [%s, %zu bytes]", sel.file.c_str(), sel.html.size());
-  std::printf("\n");
+  sel = std::move(result.selection);
+  std::printf("[serve] webui      : %s\n", engine::webui::describe(sel).c_str());
   std::fflush(stdout);
+  return true;
 }
 
 const std::string& webui_html() { return webui_selection().html; }
@@ -2355,6 +2294,16 @@ bool api_key_required(const Options& opts, const std::string& client_ip,
 }
 
 int run(Options& opts) {
+  // Resolve the chat UI before anything expensive (tokenizer/model load): a
+  // missing --webui file must fail fast and loudly instead of silently serving
+  // the built-in page or dying after a long model load.
+  {
+    std::string webui_error;
+    if (!init_webui(opts.webui, &webui_error)) {
+      std::fprintf(stderr, "[serve] ERROR: %s\n", webui_error.c_str());
+      return 1;
+    }
+  }
   ServerState st;
   st.opts = opts;
   // Any positive integer is a valid --ctx here.  Only the model loader may clamp it
@@ -2712,8 +2661,6 @@ int run(Options& opts) {
       }
     }
   }
-
-  init_webui(opts.webui);
 
   // API-key status (audit v0.1.9 #2): say whether auth is on, never print the secret.
   if (!opts.api_key.empty()) {

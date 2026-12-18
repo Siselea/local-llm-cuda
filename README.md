@@ -8,7 +8,7 @@
 > 下载 Windows x64 zip（engine.exe + launcher.exe + 启动脚本 +
 > **自研对话页 `webui/app.html`（默认 UI）**，不含模型；旧版 llama.cpp 官方 UI 仍可通过
 > `--webui llama` 切换）。**版本号以 Releases 页/包名为准**，README 不再写死版本，避免发版后
-> 文档漂移。源码构建的旧版 UI 可用 `bash tools/fetch_webui.sh` 获取。
+> 文档漂移。两个 UI 文件都随仓库/发行包提供（`webui/app.html`、`webui/index.html`）。
 
 ## 截图
 
@@ -28,7 +28,7 @@
 > `docs/SERVE.md` §5.12。API 没有内置的用户/权限体系，**不要直接暴露公网**；远程访问请放在
 > SSH 隧道/反向代理+鉴权之后。
 
-*`engine serve` 默认服务**自研对话页 `webui/app.html`**；`--webui llama` 可切回 llama.cpp 官方 UI（MIT，源码构建可用 `bash tools/fetch_webui.sh` 获取），`--webui builtin` 使用内置极简页。*
+*`engine serve` 默认服务**自研对话页 `webui/app.html`**；`--webui llama` 可切回 llama.cpp 官方 UI（MIT，随仓库/发行包提供 `webui/index.html`），`--webui builtin` 使用内置极简页。选择 `ours`/`llama` 但文件缺失时 serve 会直接报错退出（不会静默换成别的页面）。*
 
 
 
@@ -139,6 +139,30 @@ python -m pip install nvidia-cuda-nvrtc-cu12 nvidia-cublas-cu12 nvidia-cuda-runt
 > 不需要 Visual Studio、不需要安装 CUDA Toolkit、不需要管理员权限。
 > 若 Python 不在 PATH，构建时用 `PY=<python路径> bash build.sh` 指定。
 
+### 1.1 CUDA 依赖自检（`cuda-check`）
+
+不加载模型、不 `cuInit`、不分配显存，只做只读检查：
+
+```bash
+./build/engine.exe cuda-check          # 人类可读
+./build/engine.exe cuda-check --json   # 机器可读（脚本 / CI）
+```
+
+检查 NVIDIA 驱动（`nvcuda.dll` + 版本 ≥ 527.41）、NVRTC（`nvrtc64_120_0.dll`）、同目录的
+`nvrtc-builtins64_*.dll`、cuBLAS（`cublas64_12.dll`）、cuBLAS Lt（`cublasLt64_12.dll`）
+以及可选 CUDA Runtime。逐项给出状态（ok / missing / incompatible / optional-missing）、路径、
+版本、Win32 错误码（126 / 127 / 193 …）与安装建议；必需组件不可用时退出码为 1。
+
+候选搜索顺序：`--nvrtc-path` / `DSH_NVRTC_PATH`、`--cublas-dir` / `DSH_CUBLAS_DIR`
+（`DSH_CUDART_DIR` 为可选的 Runtime 目录）→ 可执行文件目录 → `CUDA_PATH` / `CUDA_HOME` →
+pip 的 `nvidia-*` wheel（`LOCALAPPDATA` / `USERPROFILE` 下的 Python 与 `PATH` 上的
+`python.exe`）→ `PATH`。找到的 DLL 先做 PE 检查（x64 位数、CUDA 12 版本、必要导出符号），
+不兼容的候选会被跳过并在报告中说明原因；同目录里版本不匹配的 builtins 也会被指出。
+
+`run` / `serve` 等真正的 GPU 路径在初始化时也先做同一份预检：失败时打印可读错误
+（缺失的 DLL、Win32 错误码与修复建议）并以退出码 3 结束，而不是裸的 `LoadLibrary` 失败。
+预检只是检查，不复制/安装任何 DLL，也不会把缺依赖的机器变成“可用”。
+
 ### 2. 构建
 
 ```bash
@@ -157,15 +181,14 @@ build/launcher.exe        # 或双击仓库根目录的 启动.bat
 - 首次启动会扫描**所有固定盘/移动盘**上的 `.gguf`（缓存位于 `build/engine-models-cache.json`，
   之后秒开；“重新扫描（后台）”按钮可强刷）。
 - 在模型下拉里选模型 → 「启动引擎」→ 「打开对话页」。
-- Release zip **已内置自研对话页**（`webui/app.html`，默认）；旧版 llama.cpp 官方前端仍可
-  通过 `--webui llama` 使用（源码构建时先 fetch，4.4MB，不随仓库提交）：
-
-```bash
-bash tools/fetch_webui.sh     # 或 python tools/fetch_webui.py
-```
-
-  （什么都没获取也能用：`--webui builtin` / 默认 ours 缺 app.html 时，serve 会提供编进 exe 的
-  内置极简聊天页，并打印 WARN。）
+- Release zip **已内置自研对话页**（`webui/app.html`，默认）**和旧版 llama.cpp 官方前端**
+  （`webui/index.html`，tag b6000，MIT，4.4MB，随仓库提交）。`--webui llama` 直接可用。
+  `tools/fetch_webui.sh`（或 `python tools/fetch_webui.py`）仍可用于重新下载/更新官方
+  bundle 到 `build/webui/`（优先级高于 `webui/`）。
+- 选择 `--webui ours` 但 `webui/app.html` 缺失/不可读，或 `--webui llama` 但
+  `webui/index.html` 缺失，或 `--webui` 传入未知值：serve 会在加载模型前打印
+  `[serve] ERROR: ...`（包含尝试过的路径和修复建议）并以退出码 1 结束，**不会**静默回退。
+  只有显式 `--webui builtin` 才使用编进 exe 的内置极简页。
 - 启动器会把日志写到 `build/launcher-engine.log`；停止/退出会清理子进程。
 
 ### 4. 命令行
@@ -184,10 +207,14 @@ bash tools/fetch_webui.sh     # 或 python tools/fetch_webui.py
 
 # 交互式（终端里会询问 ctx / kv / 放置策略；CI/管道不会提示）
 ./build/engine.exe serve <MODEL_DIR>/model.gguf
+
+# CUDA 依赖自检（不加载模型；退出码 0 = 必需组件齐全）
+./build/engine.exe cuda-check
+./build/engine.exe cuda-check --json
 ```
 
 浏览器打开 `http://127.0.0.1:7030/` 即为对话页：默认是**自研 UI `webui/app.html`**，
-可用 `--webui llama|builtin` 切换（启动日志会打印实际使用的 UI）。
+可用 `--webui llama|builtin` 切换（启动日志会打印实际使用的 UI 与字节数；缺文件会在启动时报错退出）。
 
 常用参数：
 
@@ -343,9 +370,9 @@ GitHub Actions（`.github/workflows/`）：
 
 - 本项目代码：**MIT License**，见 [`LICENSE`](LICENSE)（Copyright (c) 2026 Siselea）。
 - **自研对话页 `webui/app.html`** 为默认聊天前端（默认 UI）。旧版聊天前端来自
-  **llama.cpp**（MIT，`ggml-org/llama.cpp` tag b6000），仍保留为 `--webui llama`；源码树不提交
-  该 bundle，Release zip 可内置 `webui/index.html` + `webui/LICENSE.llama.cpp.txt`，源码构建
-  可用 `tools/fetch_webui.py` 下载。
+  **llama.cpp**（MIT，`ggml-org/llama.cpp` tag b6000），随仓库/发行包提供为
+  `webui/index.html` + `webui/LICENSE.llama.cpp.txt`，通过 `--webui llama` 使用。
+  `tools/fetch_webui.py` 可重新下载官方 bundle 到 `build/webui/`。
 - 运行时使用 **NVRTC / cuBLAS / cudart**（NVIDIA，用户自备）与 **ziglang**（MIT，构建工具）。
 - **不包含任何模型权重**；Qwen / DeepSeek / Gemma 等模型遵循各自许可证，详见
   [`THIRD-PARTY.md`](THIRD-PARTY.md)。

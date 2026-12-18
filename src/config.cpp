@@ -475,7 +475,8 @@ const OptionDef kDefs[] = {
     {"serve_webui", "ENGINE_WEBUI", "webui", true, false, Type::String, "ours", 0, 0,
      "serve: chat UI served at /: ours = webui/app.html (default), llama = "
      "webui/index.html (llama.cpp), builtin = the minimal page compiled into engine.exe. "
-     "Missing files fall back to builtin with a WARN"},
+     "A missing/unreadable file or unknown value is a startup error; there is no "
+     "silent fallback to builtin. ENGINE_WEBUI_FILE overrides the file for ours/llama"},
     {"serve_ctx", "ENGINE_SERVE_CTX", "serve-ctx", true, false, Type::Int, "0",
      0, 1 << 20,
      "context size used by `engine serve`; 0 = --ctx when given, else 4096 (KV is "

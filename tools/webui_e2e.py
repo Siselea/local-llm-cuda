@@ -357,7 +357,10 @@ def main() -> int:
     ap.add_argument("--debug-port", type=int, default=9444)
     ap.add_argument("--keep-browser", action="store_true")
     args = ap.parse_args()
-    out_dir = Path(args.out_dir)
+    # CDP Page.setDownloadBehavior needs an absolute downloadPath: Edge runs its
+    # browser process with a different cwd, so a relative --out-dir silently
+    # dropped the exported Markdown download.
+    out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     img_dir = ROOT / "docs" / "images"
     img_dir.mkdir(parents=True, exist_ok=True)

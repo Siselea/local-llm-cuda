@@ -1,26 +1,28 @@
 # Third-party notices / 第三方声明
 
-The source repository contains **only original source code and documentation**
-written for this project, except where explicitly noted below. It does **not**
-commit model weights, CUDA redistribution binaries, or the upstream llama.cpp
-web UI bundle; the official **Release binary zip bundles the web UI** under
-`webui/index.html` with its MIT license at `webui/LICENSE.llama.cpp.txt`.
+The source repository contains original source code and documentation written
+for this project, plus the unmodified upstream llama.cpp web UI bundle (MIT)
+at `webui/index.html` with its license at `webui/LICENSE.llama.cpp.txt`
+(noted in §1). It does **not** commit model weights or CUDA redistribution
+binaries.
 
-本仓库源码树只包含本项目自研源码与文档；**不提交模型权重、CUDA 二进制分发、
-llama.cpp webui 前端 bundle**。官方 **Release 的 Windows zip 已内置**该前端
-（`webui/index.html`）及其 MIT 许可证（`webui/LICENSE.llama.cpp.txt`）。
+本仓库源码树包含本项目自研源码与文档，以及**原样保留的 llama.cpp 官方 webui
+单文件前端（MIT）**`webui/index.html` 与其许可证 `webui/LICENSE.llama.cpp.txt`
+（见 §1）。**不提交模型权重、CUDA 二进制分发**。
 
 ## 1. llama.cpp official web UI
 
 - Project: **llama.cpp** (`ggml-org/llama.cpp`), MIT License.
 - Component used: `tools/server/public/index.html.gz` from tag **b6000**
   (upstream commit `4762ad7316`, 2025-07-27).
-- Our usage: `engine serve` serves this single-file chat UI at `/`.
-  The web UI bundle is **not committed** to the source repository (≈4.4 MB after
-  gunzip); official Release zips bundle it at `webui/index.html` together with
-  `webui/LICENSE.llama.cpp.txt`. Source builds can fetch it with
-  `python tools/fetch_webui.py` (or `bash tools/fetch_webui.sh`), which stores it
-  under `build/webui/` (git-ignored).
+- Our usage: `engine serve --webui llama` serves this single-file chat UI at `/`.
+  The unmodified bundle is committed to this source repository at
+  `webui/index.html` (4,413,949 bytes after gunzip; the only local edit is the
+  documented `/webui/pyodide.js` URL rewrite made by `tools/fetch_webui.py`),
+  together with `webui/LICENSE.llama.cpp.txt`. It is included in the source
+  archive and in the release zip. `python tools/fetch_webui.py` (or
+  `bash tools/fetch_webui.sh`) can re-download it into `build/webui/`
+  (git-ignored) for updates.
 - Upstream project: <https://github.com/ggml-org/llama.cpp>
 - Upstream license: <https://github.com/ggml-org/llama.cpp/blob/master/LICENSE>
 

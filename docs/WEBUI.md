@@ -26,12 +26,26 @@
 
 | 值 | 行为 |
 |---|---|
-| `ours`（默认） | 服务 `webui/app.html` |
-| `llama` | 服务旧的 llama.cpp 官方单文件 UI（需先 `bash tools/fetch_webui.sh` 生成 `build/webui/index.html`） |
-| `builtin` | 只使用编译进 exe 的极简备用页 |
+| `ours`（默认） | 服务 `webui/app.html`（自研离线 UI） |
+| `llama` | 服务 llama.cpp 官方单文件 UI `webui/index.html`（tag b6000，MIT，随仓库/发行包提供） |
+| `builtin` | 只使用编译进 exe 的极简备用页（不需要任何文件） |
 
-`ENGINE_WEBUI_FILE=<path>` 可覆盖具体文件路径（测试/开发用）。
+`ENGINE_WEBUI_FILE=<path>` 可覆盖 `ours`/`llama` 的文件路径（测试/开发用；`builtin` 忽略它）。
 启动日志会明确打印实际加载的 UI 与字节数。
+
+**文件查找顺序**：`<engine.exe 所在目录>/webui/` → 其上级目录的 `webui/`（仓库根）→
+当前工作目录的 `webui/`。因此 `build/webui/` 中由 `tools/fetch_webui.py` 下载的文件
+优先于仓库里的 `webui/`。
+
+**缺文件 = 启动错误，不静默回退**（v0.1.14 修复）：
+
+- `--webui` 传入 `ours|llama|builtin` 以外的值 → 报错退出（以前是 WARN + 改用 ours）；
+- `--webui ours` 找不到/读不到 `webui/app.html`，`--webui llama` 找不到/读不到
+  `webui/index.html` → 在加载模型**之前**打印 `[serve] ERROR: ...`（列出尝试过的路径和
+  修复建议）并以退出码 1 结束；**不再**悄悄提供内置极简页；
+- `ENGINE_WEBUI_FILE` 指向的文件不可读/为空 → 报错退出（以前是 WARN + 忽略）。
+
+想用内置极简页必须显式 `--webui builtin`。
 
 ## 功能
 
@@ -110,6 +124,26 @@ python tools/webui_e2e.py \
 > 说明：`qwen2.5-0.5b` 不会输出 `<think>`/`reasoning_content`，所以思考块由已保存会话
 > fixture 在真实浏览器中渲染验证；流式对话本身始终来自真实 engine。
 
+### 状态与取消竞态回归（headless，无需模型/GPU）
+
+```bash
+python tools/webui_state_race_check.py
+```
+
+脚本自带本地 mock engine（实现 `/health`、`/props`、`/v1/chat/completions` 的 SSE、慢速推理流、
+HTTP 500），用 headless Edge + CDP 打开 `webui/app.html` 并输出逐项 PASS/FAIL：
+
+- **Task 3 思考状态**：每条消息 `thinkOpen`/`thinkTouched` 随会话持久化；message id 缺失或重复时
+  迁移为稳定 id，DOM 用 `data-message-id` 关联，不再按助手消息下标匹配 `<details>`；覆盖
+  刷新/会话切换/删除会话/编辑截断（删除后续消息）/重新生成/流式自动展开/手动收起后保持收起/
+  Stop 后刷新（Task 3 共 34 项）。
+- **Task 4 请求取消竞态**：`requestSeq` 单调递增，`activeRequest{id,sessionId,controller}` 记录
+  当前请求；同一任务内 `stop+send` 后旧请求 `finally` 不清新请求的 `busy`/controller，新请求
+  正常完成；HTTP 500 显示系统错误后 UI 恢复；Stop 只取消当前请求，之后可继续发送。
+
+修改 `webui/app.html` 的 `normalizeSession`、`renderMessages`、`generate`、`stopGen` 或
+details toggle 后应先跑此脚本，再跑上面的真实 engine e2e。
+
 ### 手动调 UI
 
 1. 先构建：`bash build.sh`；
@@ -124,8 +158,9 @@ python tools/webui_e2e.py \
 |---|---|
 | `webui/app.html` | 整个界面（单文件、零依赖、离线） |
 | `webui/README-APP.md` | 本 UI 的简版开发说明 |
-| `webui/LICENSE.llama.cpp.txt` | 旧 llama.cpp UI 的可选 MIT 许可记录（保留） |
-| `tools/fetch_webui.sh/.py` | 获取旧 llama.cpp UI（仅 `--webui llama` 需要） |
+| `webui/index.html` | llama.cpp 官方单文件 UI（tag b6000，MIT，4.4MB，随仓库提供） |
+| `webui/LICENSE.llama.cpp.txt` | 上述 llama.cpp UI 的 MIT 许可记录 |
+| `tools/fetch_webui.sh/.py` | 重新下载/更新官方 UI 到 `build/webui/`（可选） |
 | `tools/webui_e2e.py` | headless Edge/CDP 真实浏览器 e2e |
 
 localStorage key：
@@ -160,11 +195,14 @@ localStorage key：
 
 ## 旧 UI / 兼容性
 
-旧的 llama.cpp 官方单文件 UI 仍保留为可选项：
+llama.cpp 官方单文件 UI 现在随仓库/发行包提供（`webui/index.html`，tag b6000），可直接使用：
 
 ```bash
-bash tools/fetch_webui.sh                 # 下载 4.4MB 官方 bundle 到 build/webui/
 ./build/engine.exe serve model.gguf --port 7030 --webui llama
 ```
+
+`tools/fetch_webui.sh` 仅在需要重新下载/更新 bundle 时使用（写到 `build/webui/`）。
+该官方 UI 中的 Python 代码执行功能依赖 `/webui/pyodide.js`，本引擎不提供该静态文件，
+因此这部分功能不可用；普通聊天（SSE）正常。自研 `webui/app.html` 不受影响。
 
 `webui/LICENSE.llama.cpp.txt` 和 `THIRD-PARTY.md` 中的 llama.cpp MIT 记录不会删除。
