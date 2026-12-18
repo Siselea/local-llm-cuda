@@ -247,13 +247,24 @@ void DenseRunner::load_q35_ffn(int i, LayerW& w) {
     if (std::getenv("ENGINE_DBG_Q35LOAD"))
       std::fprintf(stderr, "[q35load] layer %d gpu_experts_=%d gpu_n=%d gpu_moe_layers=%d ne=%d\n",
                    i, gpu_experts_, gpu_n, gpu_moe_layers_, ne_all);
+    // Hot-expert pin (same contract as the non-SSM loader in runner.cpp): slot `new_id`
+    // holds the weights of expert `expert_pin_order_[layer][new_id]`, and the router
+    // output is remapped with the inverse permutation in run_moe().
+    const std::vector<int>* pin = (expert_pin_active_ && i < static_cast<int>(
+                                           expert_pin_order_.size()))
+                                      ? &expert_pin_order_[static_cast<size_t>(i)]
+                                      : nullptr;
+    auto pin_src = [&](int new_id) {
+      return pin ? (*pin)[static_cast<size_t>(new_id)] : new_id;
+    };
     w.q_experts.resize(static_cast<size_t>(gpu_n) * 3);
     for (int e = 0; e < gpu_n; ++e) {
-      load_qtensor_span(g_name, e * gb_g, gb_g, expert_inter_, hidden_,
+      const int src = pin_src(e);
+      load_qtensor_span(g_name, src * gb_g, gb_g, expert_inter_, hidden_,
                         w.q_experts[e * 3 + 0]);
-      load_qtensor_span(u_name, e * gb_u, gb_u, expert_inter_, hidden_,
+      load_qtensor_span(u_name, src * gb_u, gb_u, expert_inter_, hidden_,
                         w.q_experts[e * 3 + 1]);
-      load_qtensor_span(down_name, e * db, db, hidden_, expert_inter_,
+      load_qtensor_span(down_name, src * db, db, hidden_, expert_inter_,
                         w.q_experts[e * 3 + 2]);
     }
     {
@@ -308,6 +319,22 @@ void DenseRunner::load_q35_ffn(int i, LayerW& w) {
       w.h_gate_bytes = read_gguf_raw(gate_name);
       w.h_up_bytes = read_gguf_raw(up_name);
       w.h_down_bytes = read_gguf_raw(down_name);
+      // Hot-expert pin: permute the host slabs into the new expert order so the CPU
+      // path can keep indexing by (new) expert id (identical to runner.cpp).
+      if (pin) {
+        auto permute_slabs = [&](std::vector<unsigned char>& bytes, size_t slab) {
+          std::vector<unsigned char> out(bytes.size());
+          for (int e = 0; e < ne_all; ++e) {
+            const int src = (*pin)[static_cast<size_t>(e)];
+            std::memcpy(out.data() + static_cast<size_t>(e) * slab,
+                        bytes.data() + static_cast<size_t>(src) * slab, slab);
+          }
+          bytes.swap(out);
+        };
+        permute_slabs(w.h_gate_bytes, gb_g);
+        permute_slabs(w.h_up_bytes, gb_u);
+        permute_slabs(w.h_down_bytes, db);
+      }
     }
   } else {
     const bool qg = load_qtensor(p + "ffn_gate.weight", w.qg);

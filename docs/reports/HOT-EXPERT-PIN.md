@@ -1,10 +1,8 @@
-> **Status: NEGATIVE RESULT — do not merge the pin implementation.**
-> The load-time reorder / placement code lives on branch `feat/hot-expert-pin` and stays
-> there: measured pin32 = 15.0 tok/s vs baseline 23.0 tok/s (0.65x) and an unresolved
-> 35B-specific reorder bug. This branch only ships the reports and tools; the pin-file
-> generator (`tools/expert_pin.py`) may be reused by future batched-decode-GEMV work.
-> `tools/pin_ab.py` / `tools/check_expert_pin.py` are part of the unmerged branch.
-
+> **Status: 2026-12-05 NEGATIVE RESULT (historical) — pin disabled by default.**
+> The pin implementation was later merged for GES v2 (`feat/hot-expert-pin` merged into
+> main on 2026-12-18) together with a batched GPU expert path; see
+> `docs/reports/GES-V2-REPORT.md` for the follow-up measurements and the reorder-bug
+> resolution.  The original text below is kept as the historical record.
 # Hot-expert pin (decode heterogeneous co-op) — implementation report
 
 Status: **stage 1 implemented** (2026-12-05); 35B decode A/B + N scan pending the GPU
