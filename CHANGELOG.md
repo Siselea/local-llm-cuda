@@ -41,6 +41,17 @@
   结论：单 token decode 每槽工作量相同且 memory-bound，没有可再平衡的空间；默认保持 off，
   仅作可观测性/实验用途。详见 `docs/GES-ENERGY-REPORT.md`。
 
+- **Qwen4-35B-A3B (qwen4exp) 架构移植**（`src/qwen4exp.cpp`、`include/engine/qwen4_kernels.h`、
+  `src/ir.cpp`、`src/runner.cpp`、`src/config.cpp`）：hyper-connection（4 stream）、
+  PLE（NGram embedding 表 + 9 行 conv state）、QSA indexer、GatedDeltaNet、MoE 的前向与加载；
+  `--ple-table-file` / `ENGINE_PLE_TABLE_FILE` 探测 shard2 的 `per_layer_token_embd.weight`；
+  `ENGINE_Q4_SPARSE_MIN_CTX` 默认 2051。新增 IQ4_XS / IQ4_NL 的 CPU 反量化
+  （`include/engine/quant_iq.h`、`src/quant_iq.cpp`、`tests/test_quant_iq.cpp` 70737 checks）。
+  `engine info` 通过，`engine run` greedy 输出 `220 3296 14 14`；逐层与 HF transformers 一致。
+  **注意**：18.55 GiB 模型在 12 GiB RTX 3060 上只有 8–14/40 层 MoE 专家在显存，其余走 CPU
+  专家离载（≈5 tok/s，prefill 308 ms / decode 186 ms/token）；与 strata 参考仍不一致（未关闭）。
+  详见 `docs/reports/QWEN4EXP-PORT.md`。
+
 ### 修复
 
 - **WebUI 思考块状态恢复与稳定消息 ID**（`webui/app.html`）：会话消息现在持久化

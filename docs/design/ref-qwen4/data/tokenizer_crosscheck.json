@@ -1,0 +1,14 @@
+{
+ "prompt-raw": {
+  "n": 5,
+  "match_strata_tokenizer": true
+ },
+ "prompt-chat": {
+  "n": 35,
+  "match_strata_tokenizer": true
+ },
+ "prompt-chat-think": {
+  "n": 34,
+  "match_strata_tokenizer": true
+ }
+}

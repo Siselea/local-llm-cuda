@@ -328,6 +328,57 @@ Model build_from_gguf(const gguf::Model& g) {
   // *_swa variants select per-layer values, and optional tensors enable ops.
   // -------------------------------------------------------------------------
   {
+    // ---- qwen4exp (Qwen4-35B-A3B): hyper-connections, QSA indexer, PLE -----
+    const bool q4exp = m.arch == "qwen4exp";
+    if (q4exp) {
+      auto arr64 = [&](const std::string& key) {
+        return g.get_int_array(m.arch + "." + key);
+      };
+      m.hc.count = static_cast<int>(meta_int(g, m.arch, "hyper_connection.count"));
+      m.hc.low_rank = static_cast<int>(meta_int(g, m.arch, "hyper_connection.low_rank"));
+      m.indexer.n_head = static_cast<int>(meta_int(g, m.arch, "attention.indexer.head_count"));
+      m.indexer.key_length =
+          static_cast<int>(meta_int(g, m.arch, "attention.indexer.key_length"));
+      m.indexer.top_k = static_cast<int>(meta_int(g, m.arch, "attention.indexer.top_k"));
+      for (int64_t v : arr64("attention.compress_ratios"))
+        m.compress_ratios.push_back(static_cast<int>(v));
+      for (int64_t v : arr64("attention.recurrent_layers"))
+        m.recurrent_layers.push_back(v != 0 ? 1 : 0);
+      auto& ple = m.ple;
+      for (int64_t v : arr64("ple.layers")) ple.layers.push_back(static_cast<int>(v));
+      ple.ngram = static_cast<int>(meta_int(g, m.arch, "ple.ngram_size"));
+      ple.heads_per_ngram = static_cast<int>(meta_int(g, m.arch, "ple.heads_per_ngram"));
+      ple.conv_kernel = static_cast<int>(meta_int(g, m.arch, "ple.conv_kernel"));
+      ple.eos_id = static_cast<int>(meta_int(g, m.arch, "ple.eos_token_id", -1));
+      ple.image_id = static_cast<int>(meta_int(g, m.arch, "ple.image_token_id", -1));
+      ple.row_dim = static_cast<int>(meta_int(g, m.arch, "embedding_length_per_layer_input"));
+      ple.layer_multipliers = arr64("ple.layer_multipliers");
+      ple.head_offsets = arr64("ple.head_offsets");
+      for (int64_t v : arr64("ple.head_vocab_sizes"))
+        ple.head_vocab_sizes.push_back(static_cast<int>(v));
+      // The PLE table is expected to have sum(head_vocab_sizes) + max(head_offsets) rows
+      // (the last head of the GGUF table has no padding rows).  Only a hint for the loader.
+      {
+        int64_t rows = 0;
+        for (size_t h = 0; h < ple.head_offsets.size() && h < ple.head_vocab_sizes.size(); ++h)
+          rows = std::max<int64_t>(rows, ple.head_offsets[h] + ple.head_vocab_sizes[h]);
+        ple.table_rows = static_cast<int>(rows);
+      }
+      if (!m.recurrent_layers.empty()) {
+        if (static_cast<int>(m.recurrent_layers.size()) == m.n_layer) {
+          for (int i = 0; i < m.n_layer; ++i)
+            m.layers[i].kind = m.recurrent_layers[i] ? "linear" : "attn";
+        } else if (m.attn.full_attention_interval > 0) {
+          for (int i = 0; i < m.n_layer; ++i)
+            m.layers[i].kind =
+                ((i + 1) % m.attn.full_attention_interval == 0) ? "attn" : "linear";
+        }
+      }
+      // qwen4exp routers use softmax + normalized top-k and one shared expert.
+      m.moe.norm_topk = true;
+      if (m.moe.n_shared == 0) m.moe.n_shared = 1;
+    }
+
     auto has_t = [&](const std::string& n) {
       for (const auto& t : m.tensors)
         if (t.name == n) return true;
@@ -443,6 +494,21 @@ Model build_from_gguf(const gguf::Model& g) {
     // MoE models here; they keep their existing, verified code paths.
     caps.extended = caps.per_layer_attn || caps.sandwich_norm || caps.layer_scalar ||
                     caps.logit_softcap != 0.0 || caps.rope_freq_factors;
+    if (q4exp) {
+      // The qwen4exp path is fully dedicated; the generic gemma-style family traits
+      // derived from the qk-norm tensors must not leak into it.
+      caps.extended = false;
+      caps.gelu_mlp = false;
+      caps.embed_scale = 1.0;
+      caps.attn_scale = 0.0;
+      caps.logit_softcap = 0.0;
+      caps.attn_logit_softcap = 0.0;
+      for (int i = 0; i < m.n_layer; ++i) {
+        m.layers[i].attn.v_norm = false;
+        m.layers[i].attn.sandwich = false;
+        m.layers[i].attn.layer_scalar = false;
+      }
+    }
     if (caps.extended) {
       int n_eq_v = 0;
       for (int i = 0; i < m.n_layer; ++i)
@@ -505,10 +571,17 @@ std::vector<std::string> validate(Model& m) {
                          std::to_string(ts.size()));
           continue;
         }
-        for (const auto* t : ts)
-          if (static_cast<int>(t->shape[0]) != m.moe.n_expert)
-            errs.push_back(t->name + ": expert dim " + std::to_string(t->shape[0]) +
+        for (const auto* t : ts) {
+          // GGUF fused expert tensors store the stacked expert matrices as [in, out, E]
+          // (experts last) while older quants use [E, ...] (experts first); accept both.
+          const bool first = static_cast<int>(t->shape[0]) == m.moe.n_expert;
+          const bool last = t->shape.size() == 3 &&
+                            static_cast<int>(t->shape[2]) == m.moe.n_expert;
+          if (!first && !last)
+            errs.push_back(t->name + ": expert dim " +
+                           std::to_string(first ? t->shape[0] : t->shape.back()) +
                            " != n_expert " + std::to_string(m.moe.n_expert));
+        }
       } else {
         const size_t expected = static_cast<size_t>(m.moe.n_expert) * 3;
         if (ts.size() != expected)
@@ -691,7 +764,7 @@ std::vector<std::string> validate(Model& m) {
   // not deep inside the loader with a partial model loaded.
   {
     const char* kSupported[] = {"F32", "F16", "BF16", "Q4_K", "Q5_K", "Q6_K",
-                                "Q8_0", "Q5_0", "Q5_1"};
+                                "Q8_0", "Q5_0", "Q5_1", "IQ4_XS", "IQ4_NL"};
     std::set<std::string> unsupported;
     for (const auto& t : m.tensors) {
       if (t.role == Role::OTHER || t.role == Role::NORM) continue;
@@ -749,6 +822,49 @@ std::vector<std::string> validate(Model& m) {
                      std::to_string(m.vocab));
       break;
     }
+  }
+
+  // ---- qwen4exp (Qwen4-35B-A3B) shape checks --------------------------------
+  if (m.arch == "qwen4exp") {
+    if (m.hc.count <= 0 || m.hc.low_rank <= 0)
+      errs.push_back("qwen4exp: hyper_connection.count/low_rank metadata missing");
+    else if (m.hidden % m.hc.count != 0)
+      errs.push_back("qwen4exp: hidden " + std::to_string(m.hidden) +
+                     " not divisible by hyper_connection.count " +
+                     std::to_string(m.hc.count));
+    if (m.indexer.n_head <= 0 || m.indexer.key_length <= 0 || m.indexer.top_k <= 0)
+      errs.push_back("qwen4exp: attention.indexer.{head_count,key_length,top_k} missing");
+    if (m.ple.layers.empty() || m.ple.ngram <= 0 || m.ple.heads_per_ngram <= 0 ||
+        m.ple.conv_kernel <= 0 || m.ple.row_dim <= 0)
+      errs.push_back("qwen4exp: ple.* metadata missing (layers/ngram_size/heads_per_ngram/"
+                     "conv_kernel/embedding_length_per_layer_input)");
+    if (m.ple.head_offsets.size() != m.ple.head_vocab_sizes.size() ||
+        m.ple.head_offsets.size() !=
+            static_cast<size_t>((m.ple.ngram - 1) * m.ple.heads_per_ngram))
+      errs.push_back("qwen4exp: ple.head_offsets/head_vocab_sizes size mismatch (expected " +
+                     std::to_string((m.ple.ngram - 1) * m.ple.heads_per_ngram) +
+                     " hash heads = (ngram-1)*heads_per_ngram)");
+    if (m.hidden % m.ple.row_dim != 0)
+      errs.push_back("qwen4exp: hidden " + std::to_string(m.hidden) +
+                     " not divisible by ple row dim " + std::to_string(m.ple.row_dim));
+    if (!m.compress_ratios.empty() &&
+        static_cast<int>(m.compress_ratios.size()) != m.n_layer)
+      errs.push_back("qwen4exp: attention.compress_ratios has " +
+                     std::to_string(m.compress_ratios.size()) + " entries for " +
+                     std::to_string(m.n_layer) + " layers");
+    if (!m.recurrent_layers.empty() &&
+        static_cast<int>(m.recurrent_layers.size()) != m.n_layer)
+      errs.push_back("qwen4exp: attention.recurrent_layers has " +
+                     std::to_string(m.recurrent_layers.size()) + " entries for " +
+                     std::to_string(m.n_layer) + " layers");
+    for (int i = 0; i < m.n_layer; ++i) {
+      if (m.layers[i].kind != "linear" && m.layers[i].kind != "attn")
+        errs.push_back("qwen4exp: layer " + std::to_string(i) + " has unknown kind '" +
+                       m.layers[i].kind + "'");
+    }
+    if (m.moe.n_shared != 1)
+      errs.push_back("qwen4exp: expected one shared expert (n_shared=" +
+                     std::to_string(m.moe.n_shared) + ")");
   }
   return errs;
 }

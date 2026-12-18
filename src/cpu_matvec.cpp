@@ -1,5 +1,6 @@
 #include "engine/cpu_matvec.h"
 #include "engine/config.h"
+#include "engine/quant_iq.h"
 
 #include <chrono>
 #include <cmath>
@@ -46,6 +47,8 @@ QK qk_of(const std::string& type) {
   if (type == "Q8_0") return {34, 32};
   if (type == "Q5_0") return {22, 32};
   if (type == "Q5_1") return {24, 32};
+  if (type == "IQ4_XS") return {136, 256};
+  if (type == "IQ4_NL") return {18, 32};
   throw std::runtime_error("cpu::matvec: unsupported quant type " + type);
 }
 
@@ -242,6 +245,8 @@ void scale_min(int sub, const unsigned char* s, int* sc, int* mn) {
 }  // namespace
 
 void dequant_block(const std::string& type, const unsigned char* p, float* out) {
+  if (type == "IQ4_XS") { dequant_iq4_xs(p, out); return; }
+  if (type == "IQ4_NL") { dequant_iq4_nl(p, out); return; }
   if (type == "Q4_K") {
     const float d = half_to_float(*reinterpret_cast<const std::uint16_t*>(p));
     const float dmin = half_to_float(*reinterpret_cast<const std::uint16_t*>(p + 2));

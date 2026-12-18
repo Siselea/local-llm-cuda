@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <fstream>
 
 #include "engine/cuda.h"
 #include "engine/ges.h"
@@ -254,6 +255,22 @@ class DenseRunner {
       bool attn_kind = false;
     };
     Q35W q35;
+    // qwen4exp (Qwen4-35B-A3B): hyper-connection mixers, PLE, QSA indexer.
+    struct Qwen4W {
+      cuda::Buffer hc_attn_norm, hc_ffn_norm;       // [4*H] plain weights
+      QTensor hc_attn_down, hc_attn_up, hc_attn_inject;
+      QTensor hc_ffn_down, hc_ffn_up, hc_ffn_inject;
+      // PLE (only the blocks listed in ple.layers)
+      bool has_ple = false;
+      cuda::Buffer ple_key, ple_value, ple_conv;    // f32 [8H][H] / [H][H] / [C*4]
+      cuda::Buffer ple_norm_key, ple_norm_query, ple_norm_conv;  // [4H] / [4H] / [4H]
+      // QSA indexer (full-attention layers)
+      bool has_idx = false;
+      cuda::Buffer idx_qp, idx_kp;                  // f32 [indexer_q][H] / [K][H]
+      cuda::Buffer idx_q_norm, idx_k_norm;          // [K]
+      cuda::Buffer idx_kc;                          // [max_seq][K] raw indexer key cache
+    };
+    Qwen4W q4;
     bool is_linear = false;
     // shared experts (DeepSeek style): always-active dense FFN inside a MoE layer
     cuda::Buffer sh_gate, sh_up, sh_down;
@@ -480,6 +497,21 @@ class DenseRunner {
   // attention/mixer part only (split out so CPU-layer graphs can capture it)
   void run_q35_linear_attn(int layer, int n_tokens, int start_pos);
   void run_q35_attn_attn(int layer, int n_tokens, int start_pos);
+  // qwen4exp (Qwen4-35B-A3B): hyper-connection + GDN/QSA + PLE + MoE stack
+  void load_qwen4exp();
+  void load_q4_layer(int i, LayerW& w);
+  void q4_init_scratch();
+  void q4_reset_state();
+  void q4_ensure_ple_table(int n_tokens);
+  void q4_ensule_table_file();
+  void q4_grms(void* x, void* w, void* y, int rows, int n);
+  void run_qwen4exp_pipeline(int n_tokens, int start_pos, bool last_row_only, int logit_row);
+  void run_q4_layer(int layer, int n_tokens, int start_pos);
+  // hc mixer: hn = GRMS(h) ; mixed = mean_s(sigmoid(m)*hn) ; inj = 2*sigmoid(raw/4)
+  void q4_hc_mixer(LayerW& w, bool ffn, int n_tokens);
+  void run_q4_linear_attn(int layer, int n_tokens, int start_pos);
+  void run_q4_full_attn(int layer, int n_tokens, int start_pos);
+  void run_q4_ple(int layer, int n_tokens);
   bool q35_layer_graph_ok(int layer) const;
   // Whole CPU layer: replay the captured attention graph, then the host MoE path.
   void run_q35_attn_graph(int layer, int start_pos);
@@ -561,6 +593,64 @@ class DenseRunner {
   void run_attn_legacy(LayerW& L, int n_tokens, int start_pos, cuda::Buffer& q,
                        cuda::Buffer& out);
   int hidden_ = 0, n_head_ = 0, n_kv_ = 0, head_dim_ = 0, inter_ = 0, vocab_ = 0;
+  // ---- qwen4exp scratch (rows_ rows) ----
+  cuda::Buffer q4_h_;              // [rows][4H] hyper-connection state
+  cuda::Buffer q4_hn_;             // [rows][4H] normalized h
+  cuda::Buffer q4_u_;              // [rows][low_rank]
+  cuda::Buffer q4_a_;              // [rows][low_rank]
+  cuda::Buffer q4_m_;              // [rows][4H] mixer logits
+  cuda::Buffer q4_inj_;            // [rows][hc]
+  cuda::Buffer q4_mixed_;          // [rows][H]
+  cuda::Buffer q4_ple_e_;          // [rows][H] dequantized PLE rows
+  cuda::Buffer q4_ple_key_;        // [rows][4H]
+  cuda::Buffer q4_ple_qn_;         // [rows][4H]
+  cuda::Buffer q4_ple_G_;          // [rows][4H]
+  cuda::Buffer q4_ple_Gn_;         // [rows][4H]
+  cuda::Buffer q4_ple_out_;        // [rows][4H] conv output
+  cuda::Buffer q4_ple_raw_;        // [rows][16][72] raw IQ4_NL table rows
+  cuda::Buffer q4_ple_conv_state_; // [9][4H]
+  cuda::Buffer q4_idx_q_;          // [rows][4][128]
+  cuda::Buffer q4_idx_k_;          // [rows][128]
+  cuda::Buffer q4_idx_kb_;         // [max_nb][128]
+  cuda::Buffer q4_idx_scores_;     // [max_nb]
+  cuda::Buffer q4_sel_;            // [rows][2052] int
+  cuda::Buffer q4_cnt_;            // [rows] int
+  cuda::Buffer q4_out_hc_norm_;    // [4H]
+  QTensor q4_out_hc_down_, q4_out_hc_up_;
+  int q4_hc_ = 4, q4_lr_ = 256, q4_hcw_ = 8192;
+  int q4_idx_nhead_ = 4, q4_idx_klen_ = 128, q4_idx_topk_ = 512;
+  int q4_sparse_min_ = 2051;
+  // PLE table (host side)
+  int q4_ple_eos_ = -1, q4_ple_ngram_ = 3, q4_ple_heads_ = 8, q4_ple_k_ = 4;
+  int q4_ple_row_dim_ = 128, q4_ple_rows_ = 0, q4_ple_row_bytes_ = 72;
+  int q4_ple_conv_dim_ = 0;
+  long long q4_ple_data_off_ = 0;
+  std::vector<int> q4_ple_layers_;
+  std::vector<long long> q4_ple_mult_;
+  std::vector<int> q4_ple_head_off_, q4_ple_head_vocab_;
+  std::vector<int> q4_ple_prev_;   // previous token ids (newest first) for PLE n-grams
+  std::vector<int> q4_tok_cur_;    // token ids of the current forward call (set in forward_impl)
+  std::ifstream q4_ple_file_;
+  bool q4_ple_file_open_ = false;
+  std::vector<unsigned char> q4_ple_raw_host_;
+  // host scratch for indexer top-k selection
+  std::vector<float> q4_scores_host_;
+  std::vector<int> q4_sel_host_, q4_cnt_host_;
+  // kernel handles
+  void* k_q4grms_ = nullptr;
+  void* k_q4siluq_ = nullptr;
+  void* k_q4hc_ = nullptr;
+  void* k_q4inject_ = nullptr;
+  void* k_q4broadcast_ = nullptr;
+  void* k_q4pleadd_ = nullptr;
+  void* k_q4pledeq_ = nullptr;
+  void* k_q4plegate_ = nullptr;
+  void* k_q4pleconv_ = nullptr;
+  void* k_q4plestate_ = nullptr;
+  void* k_q4idxq_ = nullptr;
+  void* k_q4idxbk_ = nullptr;
+  void* k_q4idxsc_ = nullptr;
+  void* k_q4sparse_ = nullptr;
   float rope_base_ = 10000.0f;
   float eps_ = 1e-5f;
 
@@ -710,6 +800,8 @@ class DenseRunner {
   void* dq_q8_0_ = nullptr;
   void* dq_q5_0_ = nullptr;
   void* dq_q5_1_ = nullptr;
+  void* dq_iq4_nl_ = nullptr;
+  void* dq_iq4_xs_ = nullptr;
   // fp16 dequant targets for the prefill GEMM (fp16 tensor cores, no f32 staging)
   void* dq_q4k_f16_ = nullptr;
   void* dq_q5k_f16_ = nullptr;

@@ -237,6 +237,53 @@ extern "C" __global__ void dequant_q8_0(const unsigned char* __restrict__ blocks
 }
 )cuda";
 
+// IQ4_NL / IQ4_XS (qwen4exp).  The 16-entry signed LUT is packed into two 64-bit
+// constants so no constant-memory symbol or local array is needed:
+// {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113}
+inline const char* kDequantIQ4 = R"cuda(
+__device__ __forceinline__ float iq4nl_lut(int i) {
+  const unsigned long long lo = 0xF6EADDCFBFAD9881ULL;
+  const unsigned long long hi = 0x7159453526190D01ULL;
+  const unsigned long long w = (i < 8) ? lo : hi;
+  const int v = (int)(signed char)((w >> (8 * (i & 7))) & 0xFFULL);
+  return (float)v;
+}
+
+// one thread per element; grid = n_blocks, block = 32
+extern "C" __global__ void dequant_iq4_nl(const unsigned char* __restrict__ blocks,
+                                          float* __restrict__ out, long long n_blocks) {
+  const long long b = blockIdx.x;
+  if (b >= n_blocks) return;
+  const unsigned char* p = blocks + b * 18;
+  const float d = half_to_float(*(const unsigned short*)(p));
+  const unsigned char* qs = p + 2;
+  const int e = threadIdx.x;  // 0..31
+  const int nib = (e < 16) ? (qs[e] & 0xF) : (qs[e - 16] >> 4);
+  out[b * 32 + e] = d * iq4nl_lut(nib);
+}
+
+// one thread per element; grid = n_blocks, block = 256
+extern "C" __global__ void dequant_iq4_xs(const unsigned char* __restrict__ blocks,
+                                          float* __restrict__ out, long long n_blocks) {
+  const long long b = blockIdx.x;
+  if (b >= n_blocks) return;
+  const unsigned char* p = blocks + b * 136;
+  const float d = half_to_float(*(const unsigned short*)(p));
+  const unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
+  const unsigned char* scales_l = p + 4;
+  const unsigned char* qs = p + 8;
+  const int e = threadIdx.x;  // 0..255
+  const int ib = e >> 5, j = e & 31;
+  const int lo = (scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xF;
+  const int hi = (int)((scales_h >> (2 * ib)) & 3u);
+  const int ls = lo | (hi << 4);
+  const float dl = d * (float)(ls - 32);
+  const int qb = qs[ib * 16 + (j & 15)];
+  const int nib = (j < 16) ? (qb & 0xF) : (qb >> 4);
+  out[b * 256 + e] = dl * iq4nl_lut(nib);
+}
+)cuda";
+
 // ---- fused dequant + matvec (decode: batch=1) -----------------------------
 // y[o] = dot(dequant(W[o, :]), x).  grid = n_out, block = 128 threads.
 // Each thread walks the row in stride-128 steps; scales are unpacked per super-block.

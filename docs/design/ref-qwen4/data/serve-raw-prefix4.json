@@ -1,0 +1,53 @@
+{
+ "name": "raw-prefix4",
+ "exe": "C:\\Users\\32040\\AppData\\Local\\Strata\\components\\shapes\\q4_lite\\engine\\0.1.83-windows-x86_64-cuda-cuda13\\strata.exe",
+ "args": [
+  "--pack",
+  "D:\\stratamodle\\packs\\qwen4-35b-a3b-ud-iq4_xs",
+  "--native",
+  "D:\\stratamodle\\models\\qwen4-35b-a3b\\trunk40-UD-IQ4_XS.gguf",
+  "--native-dense-gguf",
+  "D:\\stratamodle\\models\\qwen4-35b-a3b\\trunk40-UD-IQ4_XS.gguf",
+  "--ple-gguf",
+  "D:\\stratamodle\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+  "--mmap-experts",
+  "--spec",
+  "2",
+  "--prefill",
+  "64",
+  "--expert-profile",
+  "D:\\stratamodle\\models\\qwen4-35b-a3b\\expert-profile-40x256.bin",
+  "--expert-cache",
+  "auto",
+  "--loop-adapter",
+  "D:\\stratamodle\\models\\qwen4-35b-a3b\\Qwen4-35B-A3B-Loop.safetensors",
+  "--loop-passes",
+  "2",
+  "--loop-coda",
+  "universal",
+  "--max-context",
+  "256"
+ ],
+ "logprobs": 8,
+ "requests": [
+  {
+   "ids_file": "engine\\build\\ref-qwen4\\prompt-raw-prefix4.ids.txt",
+   "prompt_ids": [
+    760,
+    6511,
+    314,
+    9338
+   ],
+   "send": "GEN 1 logprobs=8 760,6511,314,9338",
+   "tokens": [
+    369
+   ],
+   "lp_lines": [
+    "LP -0.716665 369:-0.716665 11:-1.101362 682:-3.755354 557:-4.115074 321:-4.137083 13:-4.194334 14995:-4.725790 198:-4.867402"
+   ],
+   "done_line": "DONE 1 4 441.6 210.5 length 0 0 0 170 448 0 0 325.5 4 0 chunk=0 experts_streamed=0",
+   "elapsed_s": 0.6529960632324219,
+   "tokens_elapsed_s": null
+  }
+ ]
+}

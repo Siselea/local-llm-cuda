@@ -609,6 +609,17 @@ const OptionDef kDefs[] = {
      0, 0,
      "proportional-rope frequency factors (GGUF rope_freqs.weight, full-attention "
      "layers only): auto (metadata) | on | off"},
+    // ---------------- qwen4exp (Qwen4-35B-A3B) ----------------
+    {"ple_table_file", "ENGINE_PLE_TABLE_FILE", "ple-table-file", true, false,
+     Type::String, "",
+     0, 0,
+     "qwen4exp: GGUF shard holding per_layer_token_embd.weight (the PLE table). "
+     "Empty = auto: look for *shard2*.gguf in the model's directory."},
+    {"q4_sparse_min_ctx", "ENGINE_Q4_SPARSE_MIN_CTX", "q4-sparse-min-ctx", true, false,
+     Type::Int, "2051", 1, 1 << 20,
+     "qwen4exp: use the sparse QSA attention path once a query position reaches this "
+     "value (the default 2051 is the exact threshold where top-k starts dropping blocks; "
+     "lower it only for testing the sparse path)."},
 };
 
 constexpr size_t kNumDefs = sizeof(kDefs) / sizeof(kDefs[0]);

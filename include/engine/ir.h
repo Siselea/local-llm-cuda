@@ -112,6 +112,25 @@ struct SSMDesc {
   int time_step_rank = 0;
 };
 
+// Qwen4-35B-A3B ("qwen4exp") metadata: hyper-connections, QSA indexer, PLE.
+struct Qwen4HCDesc {
+  int count = 0;      // hyper_connection.count (streams, 4)
+  int low_rank = 0;   // hyper_connection.low_rank (256)
+};
+struct Qwen4IndexerDesc {
+  int n_head = 0, key_length = 0, top_k = 0;
+};
+struct Qwen4PLEDesc {
+  std::vector<int> layers;              // 0-based block ids carrying PLE (1)
+  int ngram = 0, heads_per_ngram = 0, conv_kernel = 0;
+  int eos_id = -1, image_id = -1;
+  int row_dim = 0;                      // embedding_length_per_layer_input (128)
+  int table_rows = 0;                   // expected rows of per_layer_token_embd.weight
+  std::vector<int64_t> layer_multipliers;
+  std::vector<int64_t> head_offsets;
+  std::vector<int> head_vocab_sizes;
+};
+
 struct TokenizerDesc {
   std::string model = "unknown", pre;
   uint64_t n_vocab = 0;
@@ -137,6 +156,11 @@ class Model {
   AttnDesc attn;
   MoEDesc moe;
   SSMDesc ssm;
+  Qwen4HCDesc hc;
+  Qwen4IndexerDesc indexer;
+  Qwen4PLEDesc ple;
+  std::vector<int> compress_ratios;   // attention.compress_ratios (per layer; 0 = linear)
+  std::vector<int> recurrent_layers;  // attention.recurrent_layers (1 = linear/GDN)
   TokenizerDesc tok;
   ArchCaps caps;
   std::vector<LayerDesc> layers;

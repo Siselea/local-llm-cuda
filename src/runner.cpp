@@ -24,6 +24,7 @@
 #include "engine/json_parse.h"
 #include "engine/kernels.h"
 #include "engine/q4km_kernels.h"
+#include "engine/qwen4_kernels.h"
 #include "engine/moe_offload.h"
 #include "engine/norm_resolve.h"
 #include "engine/st.h"
@@ -611,7 +612,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                     kernels::kKvWrite + kernels::kSiluMul +
                     kernels::kAdd + kernels::kAddThree + kernels::kAddBias + kernels::kDequantQ4K +
                     kernels::kDequantQ5K + kernels::kDequantQ6K + kernels::kDequantQ8_0 +
-                    kernels::kDequantQ5_0 + kernels::kGatherRows + kernels::kScatterAddW + kernels::kDequantQ5_1 +
+                    kernels::kDequantQ5_0 + kernels::kGatherRows + kernels::kScatterAddW + kernels::kDequantQ5_1 + kernels::kDequantIQ4 +
                     kernels::kRopeStrided + kernels::kRopeStridedFF + kernels::kSplit2 + kernels::kMlaBuildK +
                     kernels::kMlaKvWrite + kernels::kMlaAttnCached +
                     kernels::kGdConv1d + kernels::kGdConvState + kernels::kGdNormQk +
@@ -635,7 +636,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                     kernels::kGdDelta128Smem +
                     kernels::kGdDelta128Reg + kernels::kF16ToF32 + kernels::kGeluMul +
                     kernels::kScaleInplace + kernels::kSoftcapInplace + kernels::kAttnCfg +
-                    q4km::kGemvDecode + q4km::kGemmPrefill;
+                    q4km::kGemvDecode + q4km::kGemmPrefill + qwen4::kQwen4Kernels;
   mod_ = std::make_unique<cuda::Module>(cuda::compile_ptx(src, "runner.cu"));
   k_rms_ = mod_->kernel("rmsnorm");
   k_rms4_ = mod_->kernel("rmsnorm4");
@@ -754,6 +755,23 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   dq_q8_0_ = mod_->kernel("dequant_q8_0");
   dq_q5_0_ = mod_->kernel("dequant_q5_0");
   dq_q5_1_ = mod_->kernel("dequant_q5_1");
+  dq_iq4_nl_ = mod_->kernel("dequant_iq4_nl");
+  dq_iq4_xs_ = mod_->kernel("dequant_iq4_xs");
+  // qwen4exp kernels (compiled unconditionally; only launched by the qwen4exp path)
+  k_q4grms_ = mod_->kernel("q4_grms");
+  k_q4siluq_ = mod_->kernel("q4_silu_quarter");
+  k_q4hc_ = mod_->kernel("q4_hc_combine");
+  k_q4inject_ = mod_->kernel("q4_hc_inject");
+  k_q4broadcast_ = mod_->kernel("q4_broadcast_h");
+  k_q4pleadd_ = mod_->kernel("q4_ple_add");
+  k_q4pledeq_ = mod_->kernel("q4_ple_dequant");
+  k_q4plegate_ = mod_->kernel("q4_ple_gate");
+  k_q4pleconv_ = mod_->kernel("q4_ple_conv");
+  k_q4plestate_ = mod_->kernel("q4_ple_conv_state");
+  k_q4idxq_ = mod_->kernel("q4_idx_q_norm_rope");
+  k_q4idxbk_ = mod_->kernel("q4_idx_block_keys");
+  k_q4idxsc_ = mod_->kernel("q4_idx_scores");
+  k_q4sparse_ = mod_->kernel("q4_sparse_attn");
   dq_q4k_f16_ = mod_->kernel("dequant_q4k_f16");
   dq_q5k_f16_ = mod_->kernel("dequant_q5k_f16");
   dq_q6k_f16_ = mod_->kernel("dequant_q6k_f16");
@@ -2400,6 +2418,16 @@ void DenseRunner::load_weights() {
   tied_head_ = !has(head_name);
   embed_lazy_f32_ = container_ == Container::Gguf;
   if (tied_head_) lm_head_host_ = embed_host_;
+  if (ir_.arch == "qwen4exp") {
+    // Qwen4: hyper-connections + PLE + QSA/GDN hybrid.  There is no output RMSNorm
+    // (the final HC mixer feeds lm_head directly), so resolve the whole stack here
+    // and skip the generic final-norm / layer loaders below.
+    load_qwen4exp();
+    start_clock_warmer();
+    check_post_load_vram();
+    apply_auto_vram_layers();
+    return;
+  }
   // Final (output) RMSNorm: resolve by candidate name with a hidden-size shape
   // check instead of a single hard-coded spelling.  A wrong final norm is a
   // silent quality bug, so only a tensor that really exists AND has `hidden`
@@ -3012,6 +3040,10 @@ void DenseRunner::run_layer(int layer, int n_tokens, int start_pos) {
 void DenseRunner::run_layer_body(int layer, int n_tokens, int start_pos) {
   auto& L = layers_[layer];
   const bool kDebug = debug_;
+  if (ir_.arch == "qwen4exp") {
+    run_q4_layer(layer, n_tokens, start_pos);
+    return;
+  }
   if (L.ext) {
     run_layer_ext(layer, n_tokens, start_pos);
     return;
@@ -3309,6 +3341,10 @@ bool DenseRunner::prefix_state_restore(int slot) {
 // layers + final norm + lm_head, no host synchronization (graph-capturable)
 void DenseRunner::run_pipeline(int n, int start_pos, bool last_row_only) {
   n_tokens_cur_ = n;
+  if (ir_.arch == "qwen4exp") {
+    run_qwen4exp_pipeline(n, start_pos, last_row_only, n - 1);
+    return;
+  }
   int n_layer = ir_.n_layer;
   if (layers_override_ > 0) n_layer = layers_override_;
   if (n_layer > ir_.n_layer) n_layer = ir_.n_layer;
@@ -3566,6 +3602,7 @@ std::vector<float> DenseRunner::forward_impl(const std::vector<int>& tokens, int
     f.write(reinterpret_cast<const char*>(x.data()),
             static_cast<std::streamsize>(x.size() * 4));
   }
+  if (ir_.arch == "qwen4exp") q4_tok_cur_ = tokens;
   set_position(start_pos);
   // a fresh sequence must start from an empty recurrent state
   if (start_pos == 0 && ir_.ssm.variant != "none") reset_kv_and_states();
@@ -4234,6 +4271,28 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   if (dl_routing) {
     cuda::stream_sync();
     rl = static_cast<const float*>(rl_pin_.data());
+    if (ENGINE_ENV_ON("ENGINE_Q4_MOE_DBG") && layer == 0 && n_tokens == 1) {
+      std::fprintf(stderr,
+                   "[q4moe] layer0 types=%s/%s/%s gb=%zu/%zu/%zu bb=%zu/%zu/%zu be=%zu/%zu/%zu "
+                   "hid=%d inter=%d gpu_n_pre=%d ne=%d\n",
+                   L.h_type_g.c_str(), L.h_type_u.c_str(), L.h_type_d.c_str(),
+                   L.h_gate_bytes.size(), L.h_up_bytes.size(), L.h_down_bytes.size(), L.h_bb_g,
+                   L.h_bb_u, L.h_bb_d, L.h_be_g, L.h_be_u, L.h_be_d, hidden_, expert_inter_,
+                   gpu_n_pre, ne);
+      const size_t gs = static_cast<size_t>(expert_inter_) * hidden_ / L.h_be_g * L.h_bb_g;
+      std::fprintf(stderr, "[q4moe] slab=%zu byte0=%02x %02x %02x %02x %02x %02x  expert40 byte0=%02x %02x %02x %02x %02x %02x\n",
+                   gs, L.h_gate_bytes.data()[0], L.h_gate_bytes.data()[1], L.h_gate_bytes.data()[2],
+                   L.h_gate_bytes.data()[3], L.h_gate_bytes.data()[4], L.h_gate_bytes.data()[5],
+                   L.h_gate_bytes.data()[40 * gs], L.h_gate_bytes.data()[40 * gs + 1],
+                   L.h_gate_bytes.data()[40 * gs + 2], L.h_gate_bytes.data()[40 * gs + 3],
+                   L.h_gate_bytes.data()[40 * gs + 4], L.h_gate_bytes.data()[40 * gs + 5]);
+      if (FILE* fp = std::fopen("q4_moe_hn0.bin", "wb")) {
+        std::fwrite(hn_pin_.data(), 4, static_cast<size_t>(hidden_), fp);
+        std::fclose(fp);
+      }
+      std::fprintf(stderr, "[q4moe] hn0 = %.6f %.6f %.6f\n", static_cast<float*>(hn_pin_.data())[0],
+                   static_cast<float*>(hn_pin_.data())[1], static_cast<float*>(hn_pin_.data())[2]);
+    }
   }
   const auto acc_t_route0 = std::chrono::steady_clock::now();
 
@@ -4269,6 +4328,9 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   g_prof_router_ms += std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
   if (acc_moe && !use_dev) prof_acc::moe_route_ms += prof_acc::since(acc_t_route0);
+  if (ENGINE_ENV_ON("ENGINE_Q4_MOE_DBG") && layer == 0 && n_tokens == 1)
+    for (const auto& pr2 : route[0])
+      std::fprintf(stderr, "[q4moe] route e=%d w=%.6f\n", pr2.first, pr2.second);
   if (expert_pin_active_ && layer < static_cast<int>(expert_pin_new_id_.size())) {
     const auto& old_to_new = expert_pin_new_id_[static_cast<size_t>(layer)];
     for (auto& rt : route)
@@ -4538,6 +4600,26 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       }
     }
     if (!atok.empty()) {
+      if (ENGINE_ENV_ON("ENGINE_Q4_MOE_DBG") && layer == 0 && n_tokens == 1) {
+        std::vector<float> g1(inter), u1(inter), a1(inter), d1(hidden_);
+        cpu::matvec_mt(L.h_type_g, L.h_gate_bytes.data() + 40 * g_slab_g, inter, hidden_,
+                       hn_host, g1.data());
+        cpu::matvec_mt(L.h_type_u, L.h_up_bytes.data() + 40 * g_slab_u, inter, hidden_,
+                       hn_host, u1.data());
+        for (int i = 0; i < inter; ++i) a1[i] = (g1[i] / (1.f + std::exp(-g1[i]))) * u1[i];
+        cpu::matvec_mt(L.h_type_d, L.h_down_bytes.data() + 40 * d_slab, hidden_, inter, a1.data(),
+                       d1.data());
+        std::fprintf(stderr, "[q4moe] e40 gate0=%.6f %.6f %.6f u0=%.6f d0=%.6f %.6f\n", g1[0],
+                     g1[1], g1[2], u1[0], d1[0], d1[1]);
+        if (FILE* fp = std::fopen("q4moe_a40.f32", "wb")) {
+          std::fwrite(a1.data(), 4, a1.size(), fp);
+          std::fclose(fp);
+        }
+        if (FILE* fp = std::fopen("q4moe_d40.f32", "wb")) {
+          std::fwrite(d1.data(), 4, d1.size(), fp);
+          std::fclose(fp);
+        }
+      }
       const auto bt0 = std::chrono::steady_clock::now();
       cpu::moe_forward_mt(L.h_type_g, ag.data(), L.h_type_u, au.data(), L.h_type_d, ad.data(),
                           atok.data(), aw.data(), static_cast<int>(atok.size()), n_tokens,
@@ -4835,6 +4917,98 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   // ---- host-sync-free path: device routing + fused expert kernels ----
   // NOTE: opt-in while the device router is being debugged (illegal access on the
   // tiny_moe fixture). The plain fused path stays the default.
+  //
+  // ---- partial-GPU fused path: hot-expert pin (0 < gpu_n < ne), decode ----
+  // Same two slot-generic kernels as the fully-resident fused path above, but only
+  // over the GPU sub-slots.  exp_off[] is built expert-ascending, so the slots of the
+  // GPU-resident experts form the prefix [0, exp_off[gpu_n]).  The host experts are
+  // already evaluated by the batched host pass; the per-expert loop below starts at
+  // gpu_n so the GPU experts are not computed a second time (this replaces the
+  // gather+matmul+silu+matmul+scatter sequence of every GPU expert slot, ~24 launches
+  // per layer with the pinned 32/256 layout, by the two fused launches).
+  int gpu_loop_begin = 0;
+  if (!fused_done && fused_env && !layer_graph_mode_ && n_tokens == 1 && gpu_n > 0 &&
+      gpu_n < ne && !L.q_experts.empty() && !all_idx.empty()) {
+    auto type_id = [](const std::string& t) {
+      if (t == "Q4_K") return 0;
+      if (t == "Q5_K") return 1;
+      if (t == "Q6_K") return 2;
+      if (t == "Q8_0") return 3;
+      if (t == "Q5_1") return 4;
+      return -1;
+    };
+    const int type_g = type_id(L.q_experts[0].type);
+    const int type_u = type_id(L.q_experts[1].type);
+    const int type_d = type_id(L.q_experts[2].type);
+    const int nact_gpu = exp_off[static_cast<size_t>(gpu_n)];
+    if (type_g >= 0 && type_u >= 0 && type_d >= 0 && nact_gpu > 0) {
+      std::vector<const unsigned char*> gp(static_cast<size_t>(nact_gpu)),
+          up(static_cast<size_t>(nact_gpu)), dp(static_cast<size_t>(nact_gpu));
+      int slot = 0;
+      for (int e = 0; e < gpu_n; ++e) {
+        const int cnt = exp_off[static_cast<size_t>(e) + 1] - exp_off[static_cast<size_t>(e)];
+        if (!cnt) continue;
+        const unsigned char* pg =
+            static_cast<const unsigned char*>(L.q_experts[e * 3 + 0].data.data());
+        const unsigned char* pu =
+            static_cast<const unsigned char*>(L.q_experts[e * 3 + 1].data.data());
+        const unsigned char* pdv =
+            static_cast<const unsigned char*>(L.q_experts[e * 3 + 2].data.data());
+        for (int k = 0; k < cnt; ++k) {
+          gp[static_cast<size_t>(slot)] = pg;
+          up[static_cast<size_t>(slot)] = pu;
+          dp[static_cast<size_t>(slot)] = pdv;
+          ++slot;
+        }
+      }
+      if (slot == nact_gpu) {
+        const size_t need = static_cast<size_t>(nact_gpu) * 8;
+        if (moe_gp_.size() < need) {
+          moe_gp_ = cuda::Buffer(need);
+          moe_up_ = cuda::Buffer(need);
+          moe_dp_ = cuda::Buffer(need);
+        }
+        if (moe_gact_.size() < static_cast<size_t>(nact_gpu) * expert_inter_ * 4)
+          moe_gact_ = cuda::Buffer(static_cast<size_t>(nact_gpu) * expert_inter_ * 4);
+        moe_gp_.upload(gp.data(), gp.size() * 8);
+        moe_up_.upload(up.data(), up.size() * 8);
+        moe_dp_.upload(dp.data(), dp.size() * 8);
+        {
+          void* pgp = moe_gp_.data();
+          void* pup = moe_up_.data();
+          void* pi = const_cast<int*>(d_idx_base);
+          void* px = hn_.data();
+          void* pa = moe_gact_.data();
+          int hid = hidden_, inter = expert_inter_, tg = type_g, tu = type_u;
+          void* args[] = {&pgp, &pup, &pi, &px, &pa, &hid, &inter, &tg, &tu};
+          cuda::launch(k_moegateup_, (expert_inter_ + 7) / 8, nact_gpu, 1, 256, 1, 1, 0, args);
+        }
+        {
+          void* pdp = moe_dp_.data();
+          void* pi = const_cast<int*>(d_idx_base);
+          void* pw = const_cast<float*>(d_w_base);
+          void* pa = moe_gact_.data();
+          void* po = xout_.data();
+          int hid = hidden_, inter = expert_inter_, td = type_d;
+          if (deterministic_ && k_modeown_det_ != nullptr) {
+            // single token: the deterministic kernel walks slot = tok*topk + i with
+            // tok == 0, so handing it the GPU slot count keeps that mapping.
+            int tk = nact_gpu;
+            void* dargs[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td, &tk};
+            cuda::launch(k_modeown_det_, (hidden_ + 7) / 8, 1, 1, 256, 1, 1, 0, dargs);
+          } else {
+            void* dargs[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td};
+            cuda::launch(k_modeown_, (hidden_ + 7) / 8, nact_gpu, 1, 256, 1, 1, 0, dargs);
+          }
+        }
+        gpu_loop_begin = gpu_n;
+      }
+    }
+  }
+
+  // ---- host-sync-free path: device routing + fused expert kernels ----
+  // NOTE: opt-in while the device router is being debugged (illegal access on the
+  // tiny_moe fixture). The plain fused path stays the default.
   // Opt-in: the device router still differs numerically from the host path on real
   // Q4_K/Q5_K experts (fixtures with Q8_0 pass), so it stays off by default.
   // Default on when most MoE layers are GPU-resident: then the per-layer host
@@ -5007,7 +5181,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   if (grouped_here) grouped_prefill_moe(layer, n_tokens, exp_off, d_idx_base, d_w_base);
   const int expert_loop_end =
       grouped_here ? 0 : ((cpu_batched && gpu_n == 0) ? 0 : ne);
-  for (int e = 0; e < expert_loop_end && !fused_done; ++e) {
+  for (int e = gpu_loop_begin; e < expert_loop_end && !fused_done; ++e) {
     const int off_e = exp_off[static_cast<size_t>(e)];
     const int off_e1 = exp_off[static_cast<size_t>(e) + 1];
     ti.assign(all_idx.begin() + off_e, all_idx.begin() + off_e1);
@@ -5431,6 +5605,8 @@ void DenseRunner::build_half_transposed(QTensor& q) {
   else if (q.type == "Q8_0") { fn = dq_q8_0_; threads = 32; }
   else if (q.type == "Q5_0") { fn = dq_q5_0_; threads = 32; }
   else if (q.type == "Q5_1") { fn = dq_q5_1_; threads = 32; }
+  else if (q.type == "IQ4_NL") { fn = dq_iq4_nl_; threads = 32; }
+  else if (q.type == "IQ4_XS") { fn = dq_iq4_xs_; threads = 256; }
   if (!fn) return;
   void* pw = q.data.data();
   void* po = tmp.data();
@@ -5606,7 +5782,7 @@ void DenseRunner::matmul(const QTensor& w, int n_tokens, cuda::Buffer& in, cuda:
       ++probe_n;
     }
   } probe_end{&w, probe_t0, probe_on};
-  if (n_tokens == 1 && w.type != "Q5_1" && !no_gemv_) {
+  if (n_tokens == 1 && w.type != "Q5_1" && w.type != "IQ4_XS" && w.type != "IQ4_NL" && !no_gemv_) {
     // Everything about "which kernel for this shape" is decided by choose_gemv()
     // (src/kernel_select.cpp): the threshold constants and optional calibrated
     // overrides live there, this function only launches the chosen kernel.
@@ -5763,6 +5939,8 @@ void DenseRunner::matmul(const QTensor& w, int n_tokens, cuda::Buffer& in, cuda:
   else if (w.type == "Q8_0") { fn = dq_q8_0_; threads = 32; }
   else if (w.type == "Q5_0") { fn = dq_q5_0_; threads = 32; }
   else if (w.type == "Q5_1") { fn = dq_q5_1_; threads = 32; }
+  else if (w.type == "IQ4_NL") { fn = dq_iq4_nl_; threads = 32; }
+  else if (w.type == "IQ4_XS") { fn = dq_iq4_xs_; threads = 256; }
   if (!fn) throw std::runtime_error("no dequant for " + w.type);
   // Dequantise in row slabs so the f32 staging buffer stays small: a full-matrix
   // staging copy writes+reads 4 bytes per weight (9x the quantised traffic) and does

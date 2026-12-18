@@ -49,6 +49,8 @@
 | [T7-BENCHMARK.md](T7-BENCHMARK.md) | T7 — 目标机型基准与验证（2026-12-12） | 三目标判定：Qwen4-35B no-go（缺 `output_norm.weight`）、gpt-oss-20b no-go（MXFP4 专家）、Huihui-35B-A3B GO；decode q4km 无差异（44.63 vs 44.77 ms/token）、融合 prefill 慢 25%、`moe_offload` 全注册 13.8 GiB 装载 OOM。 |
 | [V0114-FIVE-FIXES.md](V0114-FIVE-FIXES.md) | v0.1.14 五项缺陷修复报告（2026-12-18） | WebUI 文件/发行包一致性（随库 index.html + 严格选择器 + 归档校验）、`cuda-check` Windows 依赖预检、Thinking 状态恢复与稳定消息 ID、HTTP 取消竞态（请求 ID 生命周期）、测试接线；单测 51+81 checks、headless Edge 49/49、真机 e2e 27 PASS。 |
 
+| [QWEN4EXP-PORT.md](QWEN4EXP-PORT.md) | Qwen4-35B-A3B (qwen4exp) 移植报告（2026-12-19） | hyper-connection / PLE / QSA / GDN / MoE 移植；engine == HF transformers；由于显存 12 GiB 不足 18.55 GiB 模型，8–14/40 层专家在 GPU、其余 CPU 离载，≈5 tok/s；与 strata 参考不一致未关闭。 |
+
 ## 已清理 / removed during repository cleanup
 
 - `README-v0-ARCHIVE.md` — 开发期旧 README（历史数字与里程碑），已被仓库根目录 README 取代；需要考古可在 git 历史中查看。
