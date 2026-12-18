@@ -24,6 +24,23 @@
   168 组 / 342 checks，种子 0x51D11）与 `tests/test_prop_prefill_stream.cpp`（分块 prefill 等价性，
   f32/Q8_0/Q4_0 × 4 种切分，720 checks，种子 0x5EA11）。两者已接入 `build.sh`，默认种子与额外种子均绿。
 
+- **GES — GPU Energy Super（实验特性，默认关闭，实测负结果）**：按提示词落地的 expert-slot 级
+  逻辑 CTA 预算 + 反馈控制——`include/engine/ges.h` / `src/ges.cpp`（Scheduler / FeedbackController /
+  Profiler / estimate_work，纯逻辑）、`include/engine/ges_energy.h` / `src/ges_energy.cpp`
+  （NVML 功率采样 + 梯形积分 + J/token）、`kernels.h` 新增 `moe_gateup_silu_ges` /
+  `moe_down_scatter_ges`（per-slot CTA 预算 + grid-stride 行循环，每行仍精确算一次）、
+  `runner.cpp` 接入 host 路由融合 decode、`config.cpp` 新增 `ges_mode`（off 默认 /
+  performance / balanced / energy）、`ges_credit`、`ges_feedback`、`ges_energy`（默认 false）、
+  `ges_report`（JSON）。新增 `tests/test_ges_core.cpp`（73 checks）、`tests/test_ges_energy.cpp`
+  （426 checks）、`tests/test_ges_kernel.cpp`（45/45）、`tools/ges_bench.py`（A/B/C/D 编排）与
+  `docs/GES-PHASE0-AUDIT.md` / `GES-ENERGY-DESIGN.md` / `GES-ENERGY-REPORT.md`。
+  实测（RTX 3060，3 次重复）：DeepSeek-Coder-V2-Lite-Q5_K_M decode 43.84 → performance 46.34
+  （+5.7%）/ balanced 46.61（+6.3%）/ energy 59.68（+36%，含 NVML 逐层采样）；Huihui-35B
+  Q4_K_M 40.63 → 42.47 / 42.75（+4.5% / +5.2%）；生成 token 与基线逐 token 相同。微基准
+  172.6 µs 基线 vs GES budget 32→186.7、8→224.3、1→906.0 µs：**任何受限预算都更慢**。
+  结论：单 token decode 每槽工作量相同且 memory-bound，没有可再平衡的空间；默认保持 off，
+  仅作可观测性/实验用途。详见 `docs/GES-ENERGY-REPORT.md`。
+
 ### 修复
 
 - **WebUI 思考块状态恢复与稳定消息 ID**（`webui/app.html`）：会话消息现在持久化

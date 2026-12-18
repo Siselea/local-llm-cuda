@@ -19,6 +19,8 @@
 #include "engine/cpu_matvec.h"
 #include "engine/cuda.h"
 #include "engine/fp16.h"
+#include "engine/ges.h"
+#include "engine/ges_energy.h"
 #include "engine/kernels.h"
 #include "engine/q4km_kernels.h"
 #include "engine/moe_offload.h"
@@ -705,6 +707,8 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_gemvf32_ = mod_->kernel("gemv_f32");
   k_moegateup_ = mod_->kernel("moe_gateup_silu");
   k_modeown_ = mod_->kernel("moe_down_scatter");
+  k_moegateup_ges_ = mod_->kernel("moe_gateup_silu_ges");
+  k_modeown_ges_ = mod_->kernel("moe_down_scatter_ges");
   k_moeroute_ = mod_->kernel("moe_route");
   k_expert_trace_ = mod_->kernel("expert_trace_topk");
   k_zerofill_ = mod_->kernel("zero_fill");
@@ -1677,6 +1681,78 @@ DenseRunner::~DenseRunner() {
   }
   cuda::kprof_dump();
   prof_acc::dump();
+  ges_write_report();
+}
+
+// ---- GES setup: read the config, build the scheduler and the NVML monitor -----------
+void DenseRunner::ges_init() {
+  ges_inited_ = true;
+  auto& cfg = engine::config::Config::get();
+  const std::string mode_str = cfg.get_string("ges_mode");
+  ges::Mode mode = ges::Mode::Off;
+  if (!ges::parse_mode(mode_str, &mode)) {
+    std::fprintf(stderr,
+                 "[ges] unknown ges_mode '%s' - GES disabled (off|performance|balanced|energy)\n",
+                 mode_str.c_str());
+    mode = ges::Mode::Off;
+  }
+  ges_mode_ = mode;
+  if (mode == ges::Mode::Off) return;
+  ges_credit_cfg_ = static_cast<int>(cfg.get_int("ges_credit"));
+  ges_feedback_ = cfg.get_bool("ges_feedback");
+  ges_energy_ = cfg.get_bool("ges_energy");
+  if (mode == ges::Mode::Energy && !ges_energy_) {
+    ges_energy_ = true;  // the energy controller has no metric without power samples
+    std::fprintf(stderr, "[ges] energy mode enables NVML power sampling\n");
+  }
+  ges_report_ = cfg.get_string("ges_report");
+  if (k_moegateup_ges_ == nullptr || k_modeown_ges_ == nullptr) {
+    std::fprintf(stderr, "[ges] *_ges kernels missing from the CUDA module - GES disabled\n");
+    ges_mode_ = ges::Mode::Off;
+    return;
+  }
+  ges::Hardware hw;
+  const cuda::DeviceInfo& di = cuda::device_info();
+  if (di.sm_count > 0) hw.sm_count = di.sm_count;
+  hw.max_ctas_per_sm = 8;
+  hw.dram_bw_gbps = 360.0;
+  ges::SchedulerConfig sc;
+  sc.mode = mode;
+  sc.hw = hw;
+  ges_sched_.configure(sc);
+  ges_prof_.reset(static_cast<int>(ir_.moe.n_expert));
+  std::fprintf(stderr,
+               "[ges] mode=%s sm=%d cta_capacity=%lld credit=%d feedback=%d energy=%d report=%s\n",
+               ges::mode_name(mode), hw.sm_count,
+               static_cast<long long>(hw.cta_capacity()), ges_credit_cfg_,
+               ges_feedback_ ? 1 : 0, ges_energy_ ? 1 : 0,
+               ges_report_.empty() ? "(none)" : ges_report_.c_str());
+}
+
+// One JSON line of GES observability, written at shutdown when ges_report is set.
+void DenseRunner::ges_write_report() {
+  if (ges_report_.empty() || ges_layers_ == 0) return;
+  char head[512];
+  std::snprintf(head, sizeof(head),
+                "{\"mode\":\"%s\",\"layers\":%lld,\"slots\":%lld,\"ctas_issued\":%lld,"
+                "\"ctas_credit\":%lld,\"ms\":%.4f,\"gate_up_ms\":%.4f,\"down_ms\":%.4f,"
+                "\"last_credit\":%d,\"last_power_w\":%.2f,",
+                ges::mode_name(ges_mode_), ges_layers_, ges_slots_, ges_ctas_issued_,
+                ges_ctas_credit_, ges_ms_, ges_gu_ms_, ges_dn_ms_, ges_last_credit_,
+                ges_last_power_w_);
+  std::string out = head;
+  out += "\"scheduler\":" + ges::scheduler_stats_json(ges_sched_) + ",";
+  out += "\"controller\":" + ges::controller_stats_json(ges_ctrl_) + ",";
+  out += "\"energy\":" + ges::energy_snapshot_json(ges_energy_acc_.snapshot()) + "}";
+  std::ofstream f(ges_report_);
+  if (!f) {
+    std::fprintf(stderr, "[ges] cannot write report '%s'\n", ges_report_.c_str());
+    return;
+  }
+  f << out << "\n";
+  std::fprintf(stderr, "[ges] report %s: layers=%lld avg_layer=%.3fms %s\n", ges_report_.c_str(),
+               ges_layers_, ges_layers_ > 0 ? ges_ms_ / static_cast<double>(ges_layers_) : 0.0,
+               out.c_str());
 }
 
 DenseRunner::ExpertPlacement DenseRunner::debug_expert_placement(int layer) const {
@@ -4376,6 +4452,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
     const int nact = static_cast<int>(all_idx.size());
     if (type_g >= 0 && type_u >= 0 && type_d >= 0) {
       std::vector<const unsigned char*> gp(nact), up(nact), dp(nact);
+      std::vector<int> slot_expert(static_cast<size_t>(nact), 0);
       int slot = 0;
       for (int e = 0; e < ne; ++e) {
         const int cnt = exp_off[static_cast<size_t>(e) + 1] - exp_off[static_cast<size_t>(e)];
@@ -4390,6 +4467,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
           gp[slot] = pg;
           up[slot] = pu;
           dp[slot] = pdv;
+          slot_expert[static_cast<size_t>(slot)] = e;
           ++slot;
         }
       }
@@ -4416,6 +4494,89 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
         const int slots_per_launch =
             det_down ? std::max(topk, (moe_slots_per_launch(topk) / topk) * topk)
                      : moe_slots_per_launch(1);
+        // ---- GES (GPU Energy Super): per-expert CTA budgets on the fused decode path.
+        // Off unless ges_mode is set.  Only the host-routed path (this branch) is
+        // covered; the deterministic down kernel (k_modeown_det_) has no budget
+        // argument, so GES needs deterministic = off (or a non-det kernel).
+        if (!ges_inited_) ges_init();
+        const int tiles_gu = (expert_inter_ + 7) / 8;
+        const int tiles_dn = (hidden_ + 7) / 8;
+        bool ges_here = ges_mode_ != ges::Mode::Off && !det_down && tiles_gu > 0 &&
+                        tiles_dn > 0 && nact <= slots_per_launch;
+        if (ges_mode_ != ges::Mode::Off && det_down) {
+          static bool ges_det_warned = false;
+          if (!ges_det_warned) {
+            ges_det_warned = true;
+            std::fprintf(stderr,
+                         "[ges] deterministic=on selects the det down kernel (no CTA budget) "
+                         "- GES stays inactive; set deterministic=off to enable it\n");
+          }
+        }
+        ges::LayerWorkload ges_wl;
+        ges::Allocation ges_alloc;
+        std::vector<int> ges_budget_dn;
+        int ges_credit_this = 0;
+        int ges_max_gu = tiles_gu, ges_max_dn = tiles_dn;
+        if (ges_here) {
+          ges_wl.layer = layer;
+          ges_wl.n_experts = ne;
+          ges_wl.n_slots = nact;
+          ges_wl.slot_expert = slot_expert.data();
+          ges_wl.hidden = hidden_;
+          ges_wl.inter = expert_inter_;
+          ges_wl.quant_bits = 4;
+          ges_wl.tiles = tiles_gu;
+          if (!ges_ctrl_inited_) {
+            ges_ctrl_inited_ = true;
+            int init_credit = ges_sched_.policy_credit(nact, tiles_gu);
+            if (ges_credit_cfg_ > 0) init_credit = ges_credit_cfg_;
+            if (ges_mode_ == ges::Mode::Performance) init_credit = nact * tiles_gu;
+            ges_ctrl_.begin(nact, nact * tiles_gu, init_credit);
+            if (ges_energy_) {
+              ges_nvml_ok_ = ges_nvml_.open(0);
+              if (!ges_nvml_ok_)
+                std::fprintf(stderr, "[ges] NVML unavailable (%s) - energy sampling off\n",
+                             ges_nvml_.error().c_str());
+            }
+          }
+          int credit = nact * tiles_gu;
+          if (ges_mode_ != ges::Mode::Performance) {
+            if (ges_credit_cfg_ > 0) credit = ges_credit_cfg_;
+            else if (ges_feedback_) credit = ges_ctrl_.total();
+            else credit = ges_sched_.policy_credit(nact, tiles_gu);
+          }
+          credit = std::min(std::max(credit, nact), nact * tiles_gu);
+          ges_credit_this = credit;
+          ges_sched_.set_credit_override(credit);
+          ges_alloc = ges_sched_.schedule(ges_wl);
+          ges_sched_.set_credit_override(0);
+          if (ges_alloc.slot_budget.size() != static_cast<size_t>(nact) ||
+              ges_alloc.total_ctas <= 0) {
+            ges_here = false;
+            std::fprintf(stderr, "[ges] schedule() returned no allocation - GES skipped\n");
+          } else {
+            ges_max_gu = 1;
+            for (int i = 0; i < nact; ++i)
+              ges_max_gu = std::max(ges_max_gu, ges_alloc.slot_budget[static_cast<size_t>(i)]);
+            ges_budget_dn.resize(static_cast<size_t>(nact));
+            ges_max_dn = 1;
+            for (int i = 0; i < nact; ++i) {
+              const double scaled = static_cast<double>(ges_alloc.slot_budget[static_cast<size_t>(i)]) *
+                                    static_cast<double>(tiles_dn) / static_cast<double>(tiles_gu);
+              int b = static_cast<int>(std::llround(scaled));
+              b = std::min(std::max(b, 1), tiles_dn);
+              ges_budget_dn[static_cast<size_t>(i)] = b;
+              ges_max_dn = std::max(ges_max_dn, b);
+            }
+            if (ges_budget_gu_.size() < static_cast<size_t>(nact) * 4) {
+              ges_budget_gu_ = cuda::Buffer(static_cast<size_t>(nact) * 4);
+              ges_budget_dn_ = cuda::Buffer(static_cast<size_t>(nact) * 4);
+            }
+            ges_budget_gu_.upload(ges_alloc.slot_budget.data(), static_cast<size_t>(nact) * 4);
+            ges_budget_dn_.upload(ges_budget_dn.data(), static_cast<size_t>(nact) * 4);
+            ges_ev0_.record();
+          }
+        }
         for (int slot0 = 0; slot0 < nact; slot0 += slots_per_launch) {
           const int chunk = std::min(slots_per_launch, nact - slot0);
           {
@@ -4426,8 +4587,20 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
             void* pa = slot_off(moe_gact_.data(),
                                 static_cast<long long>(slot0) * expert_inter_ * 4);
             int hid = hidden_, inter = expert_inter_, tg = type_g, tu = type_u;
-            void* args[] = {&pgp, &pup, &pi, &px, &pa, &hid, &inter, &tg, &tu};
-            cuda::launch(k_moegateup_, (expert_inter_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
+            if (ges_here) {
+              void* pb = slot_off(ges_budget_gu_.data(), static_cast<long long>(slot0) * 4);
+              int tiles = tiles_gu;
+              int bx = 1;
+              for (int i = slot0; i < slot0 + chunk; ++i)
+                bx = std::max(bx, ges_alloc.slot_budget[static_cast<size_t>(i)]);
+              void* gargs[] = {&pgp, &pup, &pi, &px, &pa, &hid, &inter, &tg, &tu,
+                               &pb, &tiles};
+              cuda::launch(k_moegateup_ges_, bx, chunk, 1, 256, 1, 1, 0, gargs);
+              ges_ev1_.record();
+            } else {
+              void* args[] = {&pgp, &pup, &pi, &px, &pa, &hid, &inter, &tg, &tu};
+              cuda::launch(k_moegateup_, (expert_inter_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
+            }
           }
           {
             void* pdp = slot_off(moe_dp_.data(), static_cast<long long>(slot0) * 8);
@@ -4442,11 +4615,73 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
               void* dargs[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td, &tk};
               cuda::launch(k_modeown_det_, (hidden_ + 7) / 8, chunk / topk, 1, 256, 1, 1, 0,
                            dargs);
+            } else if (ges_here) {
+              void* pb = slot_off(ges_budget_dn_.data(), static_cast<long long>(slot0) * 4);
+              int maxb = ges_max_dn;
+              void* gdargs[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td, &pb, &maxb};
+              cuda::launch(k_modeown_ges_, maxb, chunk, 1, 256, 1, 1, 0, gdargs);
             } else {
               void* args[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td};
               cuda::launch(k_modeown_, (hidden_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
             }
           }
+        }
+        if (ges_here) {
+          ges_ev2_.record();
+          ges_ev2_.synchronize();
+          const double gu_ms = ges_ev0_.elapsed_ms(ges_ev1_);
+          const double dn_ms = ges_ev1_.elapsed_ms(ges_ev2_);
+          const double layer_ms = gu_ms + dn_ms;
+          double power_w = 0.0;
+          if (ges_energy_ && ges_nvml_ok_) {
+            ges::EnergySample es;
+            if (ges_nvml_.sample(es)) {
+              ges_energy_acc_.add(es);
+              power_w = es.power_w;
+              ges_last_power_w_ = power_w;
+            }
+          }
+          long long down_ctas = 0;
+          int active_experts = 0;
+          for (int i = 0; i < nact; ++i) down_ctas += ges_budget_dn[static_cast<size_t>(i)];
+          const ges::Hardware& ghw = ges_sched_.config().hw;
+          for (int e = 0; e < ne; ++e) {
+            const int slots_e = (e < static_cast<int>(ges_alloc.expert_slots.size()))
+                                    ? ges_alloc.expert_slots[static_cast<size_t>(e)] : 0;
+            if (slots_e <= 0) continue;
+            ++active_experts;
+            const int eb = (e < static_cast<int>(ges_alloc.expert_budget.size()))
+                               ? ges_alloc.expert_budget[static_cast<size_t>(e)] : 0;
+            const int sb = slots_e > 0 ? eb / slots_e : 0;
+            const double ms_e = ges_alloc.total_ctas > 0
+                                    ? layer_ms * (static_cast<double>(eb) /
+                                                  static_cast<double>(ges_alloc.total_ctas))
+                                    : 0.0;
+            ges_prof_.record(layer, e, slots_e, hidden_, expert_inter_, 4, ghw, sb, ms_e,
+                             slots_e);
+          }
+          (void)active_experts;
+          ges_sched_.end_layer(ges_wl, ges_alloc);
+          if (ges_mode_ != ges::Mode::Performance && ges_credit_cfg_ <= 0 && ges_feedback_) {
+            const double metric = (ges_mode_ == ges::Mode::Energy && power_w > 0.0)
+                                      ? layer_ms * power_w
+                                      : layer_ms;
+            (void)ges_ctrl_.observe(metric);
+          }
+          ++ges_layers_;
+          ges_ms_ += layer_ms;
+          ges_gu_ms_ += gu_ms;
+          ges_dn_ms_ += dn_ms;
+          ges_slots_ += nact;
+          ges_ctas_issued_ += ges_alloc.total_ctas + down_ctas;
+          ges_ctas_credit_ += ges_alloc.credit_total;
+          ges_last_credit_ = ges_credit_this;
+          if (ges_layers_ <= 3 || ges_layers_ % 50 == 0)
+            std::fprintf(stderr,
+                         "[ges] layer %d credit=%d ctas=%d gu=%.3fms dn=%.3fms total=%.3fms "
+                         "power=%.1fW\n",
+                         layer, ges_credit_this, ges_alloc.total_ctas, gu_ms, dn_ms,
+                         layer_ms, power_w);
         }
         fused_done = true;
       }
@@ -6735,4 +6970,3 @@ void DenseRunner::grouped_prefill_moe(int layer, int n_tokens,
 }
 
 }  // namespace runner
-

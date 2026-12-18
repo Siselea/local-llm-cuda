@@ -206,6 +206,35 @@ const OptionDef kDefs[] = {
      "still contain Q5_1). Env ENGINE_NO_DEV_ROUTE disables, ENGINE_DEV_ROUTE forces on"},
     {"keep_gpu_busy", "ENGINE_KEEP_GPU_BUSY", "keep-gpu-busy", false, false, Type::Bool, "false",
      0, 0, "run a clock warmer on a second stream during CPU expert layers"},
+    // ---------------- GES — GPU Energy Super (docs/GES-DESIGN.md) ----------------
+    {"ges_mode", "GES_MODE", "ges-mode", true, false, Type::String, "off",
+     0, 0,
+     "GES CTA-budget scheduling for GPU-resident MoE decode experts: off (default, "
+     "bit-identical baseline) | performance (full CTA budget per expert slot) | "
+     "balanced (controller tunes the budget from layer time) | energy (controller tunes "
+     "the budget from measured GPU energy per layer). Only the host-routed fused decode "
+     "path (n_tokens==1, all experts on GPU) is covered; prefill / CPU-offloaded layers "
+     "keep the existing kernels"},
+    {"ges_credit", "GES_CREDIT", "ges-credit", true, false, Type::Int, "0",
+     0, 1 << 20,
+     "GES static credit override (total CTAs per MoE layer for gate/up; down is scaled "
+     "by its own tiles). 0 = policy default / feedback controller. >0 pins the budget "
+     "and disables the feedback controller (bench sweeps, 'GES Static Allocation')"},
+    {"ges_feedback", "GES_FEEDBACK", "ges-feedback", true, false, Type::Bool, "true",
+     0, 0,
+     "let the GES feedback controller tune the credit total in balanced/energy mode "
+     "(false = static policy credit; used to separate GES Static vs Dynamic in A/B)"},
+    {"ges_energy", "GES_ENERGY", "ges-energy", true, false, Type::Bool, "false",
+     0, 0,
+     "read GPU power/energy through nvml.dll for the energy mode and Joules-per-token "
+     "reporting; default off because the per-layer NVML sample costs ~1 ms/layer "
+     "(measured), energy mode forces it on; when NVML is unavailable GES keeps "
+     "scheduling and reports N/A"},
+    {"ges_report", "GES_REPORT", "ges-report", true, false, Type::String, "",
+     0, 0,
+     "path of the JSON GES report (profiler top experts, scheduler/controller stats, "
+     "energy J/token, per-layer budget trace); empty = no file (summary still on stderr "
+     "with ENGINE_DBG_GES=1)"},
 
     // ---------------- model semantics overrides (IR is authoritative) ----------------
     {"norm_plus1", "ENGINE_NORM_PLUS1", "norm-plus1", true, false, Type::Int, "-1",

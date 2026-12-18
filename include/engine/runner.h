@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "engine/cuda.h"
+#include "engine/ges.h"
+#include "engine/ges_energy.h"
 #include "engine/ir.h"
 #include "engine/kernel_select.h"
 #include "engine/moe_offload.h"
@@ -781,6 +783,7 @@ class DenseRunner {
   void* k_f16tof32_ = nullptr;
   void* k_transpf16_ = nullptr;
   void* k_moegateup_ = nullptr;
+  void* k_moegateup_ges_ = nullptr;   // per-slot CTA budget variants (GES)
   void* k_moeroute_ = nullptr;
   void* k_zerofill_ = nullptr;
   void* k_routergemm_ = nullptr;
@@ -797,11 +800,45 @@ class DenseRunner {
   void* k_moegateupdev_ = nullptr;
   void* k_modeowndev_ = nullptr;
   void* k_modeown_ = nullptr;
+  void* k_modeown_ges_ = nullptr;
   void* k_modeowndev_det_ = nullptr;
   void* k_modeown_det_ = nullptr;
   // deterministic decode reductions (config deterministic = auto|on|off): fixed-order
   // MoE down-scatter + split-K GEMV fallbacks instead of float atomicAdd reductions.
   bool deterministic_ = true;
+  // ---- GES (GPU Energy Super): per-expert CTA budget scheduling -------------------
+  // Off unless the config key ges_mode is set (off|performance|balanced|energy).
+  // The decision logic lives in ges.h (pure logic, unit-tested by test_ges_core) and the
+  // NVML energy monitor in ges_energy.h (test_ges_energy); the runner owns the device
+  // buffers, the CUDA event timing and the per-layer decision loop around the fused
+  // decode MoE kernels (docs/GES-ENERGY-DESIGN.md).
+  void ges_init();
+  void ges_write_report();
+  ges::Mode ges_mode_ = ges::Mode::Off;
+  bool ges_inited_ = false;
+  bool ges_ctrl_inited_ = false;
+  bool ges_feedback_ = true;
+  bool ges_energy_ = true;
+  int ges_credit_cfg_ = 0;
+  std::string ges_report_;
+  ges::Scheduler ges_sched_;
+  ges::FeedbackController ges_ctrl_;
+  ges::Profiler ges_prof_;
+  ges::EnergyAccumulator ges_energy_acc_;
+  ges::NvmlMonitor ges_nvml_;
+  bool ges_nvml_ok_ = false;
+  cuda::Event ges_ev0_, ges_ev1_, ges_ev2_;
+  cuda::Buffer ges_budget_gu_, ges_budget_dn_;
+  long long ges_layers_ = 0;
+  long long ges_ctas_issued_ = 0;
+  long long ges_ctas_credit_ = 0;
+  long long ges_slots_ = 0;
+  double ges_ms_ = 0.0;
+  double ges_gu_ms_ = 0.0;
+  double ges_dn_ms_ = 0.0;
+  int ges_last_credit_ = 0;
+  double ges_last_power_w_ = 0.0;
+  double ges_energy_j_ = 0.0;
   void* k_gemvf32_ = nullptr;
   int n_tokens_cur_ = 1;   // tokens in the current forward (f32 GEMV dispatch)
   int dbg_matvec_ = 0;

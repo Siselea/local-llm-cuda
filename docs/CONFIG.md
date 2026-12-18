@@ -170,6 +170,11 @@ Q5_K 12288x4096  = q5k_dp4a_s
 | `gemm` | `--quant-gemm` | `ENGINE_GEMM` | bool | `false` | 自研量化 GEMM 用于 prefill（实验） |
 | `no_moe_fused` | `--no-moe-fused` | `ENGINE_NO_MOE_FUSED` | bool | `false` | 禁用融合 MoE kernel |
 | `keep_gpu_busy` | `--keep-gpu-busy` | `ENGINE_KEEP_GPU_BUSY` | bool | `false` | CPU 专家层执行时在副流跑时钟保温 kernel |
+| `ges_mode` | `--ges-mode <m>` | `GES_MODE` | string | `off` | GES — GPU Energy Super 的 per-slot CTA 预算调度：`off`（默认，逐位等于基线）/ `performance` / `balanced` / `energy`。只作用于 host 路由融合 decode（`n_tokens==1`、全部专家在 GPU、`dev_route=false`、`deterministic=off`）；**实测无收益（decode +4–6%，energy 另加 ~27% NVML 开销）**，默认保持 off。详见 `docs/GES-ENERGY-REPORT.md` |
+| `ges_credit` | `--ges-credit <n>` | `GES_CREDIT` | int | `0` | 静态总信用（CTA 数，按 gate/up tiles 计）；>0 钉死预算并关闭反馈控制器（Static 对照 / 扫参），0 = 策略默认或控制器 |
+| `ges_feedback` | `--ges-feedback` | `GES_FEEDBACK` | bool | `true` | balanced/energy 下是否由反馈控制器调总信用；false = 静态策略池（用于 Static vs Dynamic A/B） |
+| `ges_energy` | `--ges-energy` | `GES_ENERGY` | bool | `false` | 用 `nvml.dll` 读 GPU 功率/能量（energy 模式强制开）；默认关，逐层 NVML 采样实测 ~1 ms/层；不可用时 energy 模式回退 Balanced 语义并报 N/A |
+| `ges_report` | `--ges-report <path>` | `GES_REPORT` | string | 空 | JSON 报告输出路径（layers/slots/ctas/ms/scheduler/controller/energy 等）；空 = 只打 stderr 摘要 |
 
 ### 3.3.1 KV cache 精度 / 长上下文 / 上下文自适应
 

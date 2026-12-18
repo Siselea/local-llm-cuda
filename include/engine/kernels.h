@@ -2417,6 +2417,70 @@ extern "C" __global__ void expert_trace_topk(const int* __restrict__ slot_exp, i
   if (e >= 0 && e < ne) atomicAdd(&hist[(long long)layer * ne + e], 1);
 }
 
+// ---- per-slot CTA budget + grid-stride row loop --------------------------------
+// Same maths as moe_gateup_silu / moe_down_scatter (same qrow_t dequant path and
+// warp_reduce order), but each expert slot may cap how many CTAs it uses:
+//   budget = slot_budget ? slot_budget[slot] : full        (clamped to full)
+// A CTA with blockIdx.x >= budget returns immediately; the remaining CTAs of the
+// slot walk its row tiles with a grid stride.  Launch shape: grid = (max_budget,
+// chunk), block = 256 (8 warps), where max_budget = max over slots of budget and
+// chunk = host slot chunk (blockIdx.y = slot).  `full` is the no-split CTA count:
+// gate/up = tiles = (inter + 7) / 8, down = (hidden + 7) / 8 for 256 threads.
+// There are no cross-CTA synchronisation points, so the budget is purely a
+// scheduling cap: every row is still computed exactly once with the same
+// arithmetic, hence the results match the full-budget kernels (gate/up bitwise;
+// down only the atomic scatter order may differ).
+extern "C" __global__ void moe_gateup_silu_ges(void* const* gp, void* const* up,
+                                               const int* __restrict__ idx,
+                                               const float* __restrict__ x,
+                                               float* __restrict__ gact, int hidden,
+                                               int inter, int type_g, int type_u,
+                                               const int* __restrict__ slot_budget,
+                                               int tiles) {
+  const int slot = blockIdx.y;
+  int budget = slot_budget ? slot_budget[slot] : tiles;
+  if (budget > tiles) budget = tiles;     // clamp: budget > tiles means full budget
+  if (budget <= 0 || (int)blockIdx.x >= budget) return;
+  const unsigned char* const* gptrs = (const unsigned char* const*)gp;
+  const unsigned char* const* uptrs = (const unsigned char* const*)up;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const float* xr = x + (long long)idx[slot] * hidden;
+  for (int t = blockIdx.x; t < tiles; t += budget) {
+    const long long row = (long long)t * 8 + warp;
+    if (row >= inter) continue;
+    const float g = warp_reduce(qrow_t(type_g, gptrs[slot], row, xr, hidden, lane));
+    const float u = warp_reduce(qrow_t(type_u, uptrs[slot], row, xr, hidden, lane));
+    if (lane == 0) gact[(long long)slot * inter + row] = (g / (1.f + expf(-g))) * u;
+  }
+}
+
+// Down + weighted atomic scatter-add under the same per-slot CTA budget.  One warp
+// owns one row exactly as in moe_down_scatter (the qrow_t dot is a 32-lane warp
+// reduction, so a per-thread row loop cannot reuse it): the row sequence of CTA c
+// is c * nwarp + warp, stepped by budget * nwarp (nwarp = blockDim.x >> 5).
+// `max_budget` is the no-split CTA count: (hidden + 7) / 8 for the 256-thread launch.
+extern "C" __global__ void moe_down_scatter_ges(void* const* dp,
+                                                const int* __restrict__ idx,
+                                                const float* __restrict__ wts,
+                                                const float* __restrict__ gact,
+                                                float* __restrict__ xout, int hidden,
+                                                int inter, int type_d,
+                                                const int* __restrict__ slot_budget,
+                                                int max_budget) {
+  const int slot = blockIdx.y;
+  int budget = slot_budget ? slot_budget[slot] : max_budget;
+  if (budget > max_budget) budget = max_budget;   // clamp: budget > full means full
+  if (budget <= 0 || (int)blockIdx.x >= budget) return;
+  const int nwarp = blockDim.x >> 5;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const unsigned char* const* dptrs = (const unsigned char* const*)dp;
+  const float* ar = gact + (long long)slot * inter;
+  for (int row = (int)blockIdx.x * nwarp + warp; row < hidden; row += budget * nwarp) {
+    const float v = warp_reduce(qrow_t(type_d, dptrs[slot], row, ar, inter, lane));
+    if (lane == 0) atomicAdd(&xout[(long long)idx[slot] * hidden + row], wts[slot] * v);
+  }
+}
+
 )cuda";
 
 
