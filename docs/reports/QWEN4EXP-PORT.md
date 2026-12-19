@@ -14,6 +14,9 @@ IQ4_NL，从原分片复制到 `D:\qwen4-test`）。
 - **算力现状以 CPU 为主**：18.55 GiB 的模型在 12 GiB 的 RTX 3060 上只能放 8–14 层 MoE
   的专家在显存，其余 26–32 层的专家走 CPU 专家离载路径（见 §3）。这是当前 decode 仅
   ~5 tok/s 的直接原因，也是这一版移植的硬边界。
+- **热/冷专家 pin（后续，见 `QWEN4EXP-HOT-PIN.md`）**：把每层 top-N 高频专家放 GPU、
+  其余留在主机内存；pin48/64 约 148–150 ms/token，比默认 auto 197 ms/token 快约 1.33×。
+  同时修了一个 qwen4exp prefill 的确定性缺陷（`gd_norm_qk` 的 atomicAdd 归约）。
 
 ## 1. 实现（新增/修改）
 

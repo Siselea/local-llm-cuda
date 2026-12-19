@@ -54,6 +54,14 @@
 
 ### 修复
 
+- **qwen4exp prefill 非确定性**（`include/engine/kernels.h` `gd_norm_qk`）：GDN 的 q/k
+  归一化原来让 4 个 warp 各自 `atomicAdd` 到 shared 的平方和，求和次序由调度决定。
+  改为固定序归约（`part[8][2]` 由 thread 0 累加）。修复后 T=5 prompt 的 prefill logits
+  两跑逐位一致；`--expert-pin-file` 热专家 pin 的结果也可重复。顺带新增
+  `ENGINE_DUMP_LOGITS=1`（`src/main.cpp`，把生成前最后一行 top-8 logits 打到 stderr）。
+  实测：qwen4exp 热专家 pin48/64 约 148–150 ms/token，默认 auto placement 197.4 ms/token
+  ⇒ 1.33×；详见 `docs/reports/QWEN4EXP-HOT-PIN.md`。
+
 - **WebUI 思考块状态恢复与稳定消息 ID**（`webui/app.html`）：会话消息现在持久化
   `thinkOpen` / `thinkTouched`，`normalizeSession` 为缺失或重复的 message id 重新分配
   稳定 id；`renderMessages` 不再按“第几个助手消息”的下标去对齐 `<details data-think>`，改为

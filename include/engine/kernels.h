@@ -1194,8 +1194,9 @@ extern "C" __global__ void gd_norm_qk(float* __restrict__ q, float* __restrict__
                                       int D, float scale) {
   const int r = blockIdx.x;
   __shared__ float sh[2];
-  if (threadIdx.x < 2) sh[threadIdx.x] = 0.f;
-  __syncthreads();
+  __shared__ float part[8][2];
+  const int wlane = threadIdx.x >> 5;
+  const int nwarp = (blockDim.x + 31) >> 5;
   float sq = 0.f, sk = 0.f;
   for (int i = threadIdx.x; i < D; i += blockDim.x) {
     const float a = q[r * D + i], b = k[r * D + i];
@@ -1206,9 +1207,23 @@ extern "C" __global__ void gd_norm_qk(float* __restrict__ q, float* __restrict__
     sq += __shfl_xor_sync(0xffffffffu, sq, off);
     sk += __shfl_xor_sync(0xffffffffu, sk, off);
   }
-  if ((threadIdx.x & 31) == 0) {
-    atomicAdd(&sh[0], sq);
-    atomicAdd(&sh[1], sk);
+  // Deterministic fixed-order reduction: the old shared-memory atomicAdd from each warp
+  // summed in scheduling order, which made prefill logits differ run to run (qwen4exp
+  // amplified it to different argmaxes).  Warp partials are now combined by thread 0 in
+  // a fixed order.
+  if ((threadIdx.x & 31) == 0 && wlane < 8) {
+    part[wlane][0] = sq;
+    part[wlane][1] = sk;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float a = 0.f, b = 0.f;
+    for (int u = 0; u < nwarp && u < 8; ++u) {
+      a += part[u][0];
+      b += part[u][1];
+    }
+    sh[0] = a;
+    sh[1] = b;
   }
   __syncthreads();
   const float iq = rsqrtf(sh[0] + 1e-6f) * scale;

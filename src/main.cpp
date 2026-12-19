@@ -1513,6 +1513,16 @@ int main(int argc, char** argv) {
           if (row[i] > row[best]) best = i;
         return best;
       };
+      if (std::getenv("ENGINE_DUMP_LOGITS")) {
+        std::vector<int> ord(static_cast<size_t>(vocab));
+        for (int i = 0; i < vocab; ++i) ord[static_cast<size_t>(i)] = i;
+        std::partial_sort(ord.begin(), ord.begin() + 8, ord.end(),
+                          [&](int a, int b) { return last[a] > last[b]; });
+        std::fprintf(stderr, "[logits]");
+        for (int k = 0; k < 8; ++k)
+          std::fprintf(stderr, " %d:%.6f", ord[k], last[ord[k]]);
+        std::fprintf(stderr, "\n");
+      }
       std::printf("prompt :");
       for (int t : ids) std::printf(" %d", t);
       std::printf("\ngen    :");
