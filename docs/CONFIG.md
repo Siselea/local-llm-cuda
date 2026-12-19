@@ -397,7 +397,8 @@ launcher 的“上下文长度”是可编辑数字框（1..1048576）+ 对数�
 
 | key | CLI | env | 类型 | 默认 | 说明 |
 |---|---|---|---|---|---|
-| `deterministic` | `--deterministic` / `--deterministic=auto\|on\|off` | `ENGINE_DETERMINISTIC` | string | `auto` | `auto`/`on`：decode 的两处浮点归约改成固定顺序 —— MoE down-scatter 不再用 `atomicAdd` 合并 top-k 专家（改为每 token 一个 block、固定 slot 顺序累加），split-K GEMV 的 atomic partial 换成非原子变体。**同一 prompt 每次运行逐 token 相同**。`off`：恢复原最快 kernel（block 调度会改变浮点加法顺序，near-tie 时 argmax 可能每次不同）。见 `docs/reports/VERIFY-DETERMINISM.md`。 |
+| `deterministic` | `--deterministic` / `--deterministic=auto\|on\|off` | `ENGINE_DETERMINISTIC` | string | `auto` | `auto`/`on`：decode 的两处浮点归约改成固定顺序 —— MoE down-scatter 不再用 `atomicAdd` 合并 top-k 专家（改为每 token 一个 block、固定 slot 顺序累加），split-K GEMV 的 atomic partial 换成非原子变体（`Q80_TINY_SK` 用固定次序的
+`gemv_q8_0_skdet`，见 `docs/reports/QWEN4EXP-HOT-PIN.md` §7）。**同一 prompt 每次运行逐 token 相同**。`off`：恢复原最快 kernel（block 调度会改变浮点加法顺序，near-tie 时 argmax 可能每次不同）。见 `docs/reports/VERIFY-DETERMINISM.md`。 |
 
 **验证**：`bash tools/check_determinism.sh`（tiny fixture，verify.sh 已接入）；真实模型：
 `MODEL=<model.gguf> CTX=4096 IDS=1,2,3 N=32 bash tools/check_determinism.sh`。

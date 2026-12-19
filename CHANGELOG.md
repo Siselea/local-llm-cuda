@@ -80,6 +80,16 @@
   跨模型对照 Qwythos-9B / DeepSeek-Coder-V2-Lite / Huihui-35B / Qwen3.5-9B 中性。详见
   `docs/reports/QWEN4EXP-HOT-PIN.md` §6。
 
+- **`Q80_TINY_SK` 确定性 split-K**（`include/engine/kernels.h` 的新内核 `gemv_q8_0_skdet`，
+  `src/runner.cpp`）：默认 `deterministic=auto`(on) 会把用 float atomicAdd 的 split-K 计划
+  改道到非 split 的 `gemv_q8_0`（Q80），抵消了上一项的 tiny-n_out 提速（59.6 ms/token）。新内核
+  每个 block 持 `8/ksplit` 行、每个 warp 算一个 split 部分和，在 shared 中按 k=0..ksplit-1
+  固定次序相加（无全局原子、无 zero_fill 启动），`deterministic` 下 `Q80_TINY_SK` 保留原计划；
+  ksplit 不整除 8 的显式覆盖仍回退 Q80。qwen4exp pin128 `--n 16 --ctx 1024`：59.61 →
+  43.31 ms/token（17 → 23 tok/s），生成 token 逐位一致，3 次重复逐位相同。新增
+  `tests/test_gemv_skdet.cpp`（6 组形状，rel_l2 ≈1e-7，重复启动逐位相同）。详见
+  `docs/reports/QWEN4EXP-HOT-PIN.md` §7。
+
 ### 修复
 
 - **qwen4exp prefill 非确定性**（`include/engine/kernels.h` `gd_norm_qk`）：GDN 的 q/k

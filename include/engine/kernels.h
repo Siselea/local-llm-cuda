@@ -2880,6 +2880,50 @@ extern "C" __global__ void gemv_q8_0_sk(const unsigned char* __restrict__ W,
 }
 )cuda";
 
+inline const char* kGemvQ8SKDet = R"cuda(
+// Deterministic split-K sibling of gemv_q8_0_sk.  Same arithmetic per warp, but a
+// block owns rpb = (blockDim/32)/ksplit rows: warp w = row_local*ksplit + split.
+// The ksplit partial sums are stored to shared memory and combined in a fixed
+// (k = 0..ksplit-1) order, so the bits do not depend on block scheduling
+// (no global float atomicAdd).  Caller: ksplit divides the warp count (2,4,8).
+extern "C" __global__ void gemv_q8_0_skdet(const unsigned char* __restrict__ W,
+                                           const float* __restrict__ x, float* __restrict__ y,
+                                           int n_in, int n_out, int ksplit) {
+  const int nwarp = blockDim.x >> 5;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int rpb = nwarp / ksplit;
+  const int rloc = warp / ksplit;
+  const int s = warp - rloc * ksplit;
+  const int row = blockIdx.x * rpb + rloc;
+  __shared__ float part[32];
+  float acc = 0.f;
+  if (row < n_out) {
+    const int nb = n_in / 32;
+    const int per = (nb + ksplit - 1) / ksplit;
+    const int b0 = s * per;
+    const int b1 = min(nb, b0 + per);
+    const unsigned char* rp = W + (long long)row * nb * 34;
+    for (int b = b0; b < b1; ++b) {
+      const unsigned char* p = rp + b * 34;
+      const float d = half_to_float(*(const unsigned short*)(p));
+      const signed char* q = (const signed char*)(p + 2);
+      acc += d * (float)q[lane] * x[b * 32 + lane];
+    }
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+  }
+  if (lane == 0) part[warp] = acc;
+  __syncthreads();
+  if (threadIdx.x < rpb) {
+    const int r = blockIdx.x * rpb + threadIdx.x;
+    if (r < n_out) {
+      float t = 0.f;
+      for (int k = 0; k < ksplit; ++k) t += part[threadIdx.x * ksplit + k];
+      y[r] = t;
+    }
+  }
+}
+)cuda";
+
 inline const char* kGemvDp4a = R"cuda(// ---- int8 dp4a GEMV (Q5_K weights, int8-quantized activations) --------------
 // The activation vector is quantised once per token and the whole matvec is then
 // an int8 dot product: one __dp4a performs 4 MACs, so the 5-bit weight unpack

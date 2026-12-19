@@ -617,7 +617,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
                     kernels::kGdSsmPrep + kernels::kGdNormGate +
                     kernels::kQ35SplitGate +
                     kernels::kQ35GateMul + kernels::kQ35Split3 + kernels::kQ35Beta + kernels::kQ35BetaRaw +
-                    kernels::kMoeSharedGate + kernels::kQuantXQ8 + kernels::kGemvQ80Dp4a + kernels::kGemvQ50Dp4a + kernels::kAttnCachedW + kernels::kRepackBM + kernels::kGemvQ80BM + kernels::kGemvQ50BM + kernels::kGemvQ6KBM + kernels::kF32ToHalf + kernels::kRopeInterleaved + kernels::kTransposeF16 + kernels::kGemvF32 + std::string(std::getenv("PROBE_DEV_KERNEL") ? "#define PROBE_DEV 1\n" : "") + kernels::kMoeFused + kernels::kRouterGemm + kernels::kClockWarmer + kernels::kQuantGemm + kernels::kGemvSK + kernels::kGemvQ8SK + kernels::kGemvDp4a + kernels::kGemvDp4aQ6K +
+                    kernels::kMoeSharedGate + kernels::kQuantXQ8 + kernels::kGemvQ80Dp4a + kernels::kGemvQ50Dp4a + kernels::kAttnCachedW + kernels::kRepackBM + kernels::kGemvQ80BM + kernels::kGemvQ50BM + kernels::kGemvQ6KBM + kernels::kF32ToHalf + kernels::kRopeInterleaved + kernels::kTransposeF16 + kernels::kGemvF32 + std::string(std::getenv("PROBE_DEV_KERNEL") ? "#define PROBE_DEV 1\n" : "") + kernels::kMoeFused + kernels::kRouterGemm + kernels::kClockWarmer + kernels::kQuantGemm + kernels::kGemvSK + kernels::kGemvQ8SK + kernels::kGemvQ8SKDet + kernels::kGemvDp4a + kernels::kGemvDp4aQ6K +
                     kernels::kMlaTmpLayout +
                     kernels::kGemvQ4K + kernels::kGemvQ5K +
                     kernels::kGemvQ8_0 + kernels::kGemvQ6K + kernels::kGemvQ5_0 +
@@ -715,6 +715,7 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   gemv_q5k_sk_ = mod_->kernel("gemv_q5k_x4_sk");
   gemv_q6k_sk_ = mod_->kernel("gemv_q6k_x4_sk");
   gemv_q8_sk_ = mod_->kernel("gemv_q8_0_sk");
+  gemv_q8_skdet_ = mod_->kernel("gemv_q8_0_skdet");
   gemv_q5k_dp4a_ = mod_->kernel("gemv_q5k_x4_dp4a");
   gemv_q5k_dp4a_s_ = mod_->kernel("gemv_q5k_x4_dp4a_s");
   gemv_q6k_dp4a_ = mod_->kernel("gemv_q6k_dp4a");
@@ -5448,7 +5449,11 @@ void DenseRunner::run_gemv_plan(const GemvChoice& c, const QTensor& w, cuda::Buf
       case GemvPlan::Q5K_SK: plan = GemvPlan::Q5K_X4; break;
       case GemvPlan::Q6K_SK: plan = GemvPlan::Q6K_X4; break;
       case GemvPlan::Q6K_DP4A_SK: plan = GemvPlan::Q6K_DP4A; break;
-      case GemvPlan::Q80_TINY_SK: plan = GemvPlan::Q80; break;
+      // Q80_TINY_SK is kept: the deterministic dispatcher runs its fixed-order
+      // sibling gemv_q8_0_skdet (same split-K, no float atomicAdd) instead.
+      case GemvPlan::Q80_TINY_SK:
+        if (c.split < 1 || c.split > 8 || (8 % c.split) != 0) plan = GemvPlan::Q80;
+        break;
       default: break;
     }
   }
@@ -5575,11 +5580,19 @@ void DenseRunner::run_gemv_plan(const GemvChoice& c, const QTensor& w, cuda::Buf
       return;
     }
     case GemvPlan::Q80_TINY_SK: {
+      int ksplit = c.split;
+      if (deterministic_ && ksplit >= 1 && ksplit <= 8 && (8 % ksplit) == 0) {
+        // Deterministic split-K: each block owns rpb = 8/ksplit rows, one warp per
+        // split partial, combined in a fixed k order inside the block (no atomics).
+        const int rpb = 8 / ksplit;
+        void* sargs[] = {&pw, &px, &py, &nin, &nout, &ksplit};
+        cuda::launch(gemv_q8_skdet_, (w.n_out + rpb - 1) / rpb, 1, 1, 256, 1, 1, 0, sargs);
+        return;
+      }
       void* pz = out.data();
       long long nz = w.n_out;
       void* zargs[] = {&pz, &nz};
       cuda::launch(k_zerofill_, 8, 1, 1, 128, 1, 1, 0, zargs);
-      int ksplit = c.split;
       void* sargs[] = {&pw, &px, &py, &nin, &nout, &ksplit};
       cuda::launch(gemv_q8_sk_, (w.n_out + 7) / 8, ksplit, 1, 256, 1, 1, 0, sargs);
       return;

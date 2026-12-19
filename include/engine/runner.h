@@ -776,6 +776,7 @@ class DenseRunner {
   void* gemv_q5k_sk_ = nullptr;
   void* gemv_q6k_sk_ = nullptr;
   void* gemv_q8_sk_ = nullptr;
+void* gemv_q8_skdet_ = nullptr;
   void* gemv_q5k_dp4a_ = nullptr;
   void* gemv_q5k_dp4a_s_ = nullptr;
   void* gemv_q6k_dp4a_ = nullptr;

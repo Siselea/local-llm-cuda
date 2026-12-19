@@ -199,3 +199,50 @@ decode 每个专家要 `dequant_iq4_xs` 再 cublas sgemm。kernel prof（ENGINE_
   25.13/25.25 vs 25.31/25.20。均为中性或略快，生成 token 全部一致 ⇒ 默认值变更不损其它模型。
 - 复现：直接 `build\engine.exe run D:\qwen4-test\trunk40-UD-IQ4_XS.gguf --ids 760,6511,314,9338,369 --n 16 --ctx 1024 --no-interactive --expert-pin-file build\q4_pin128.json --expert-pin-top 128`（新默认无额外开关；对照旧默认设 `ENGINE_TINY_SK_MAX_NOUT=128`）。
 - 前提交（融合 IQ4_XS）：fba7027；本默认值变更单独提交。
+
+## 7. Q80_TINY_SK 确定性 split-K（`gemv_q8_0_skdet`）
+
+**问题**：默认 `deterministic=auto`（即 on）时，`run_gemv_plan` 把带 float `atomicAdd` 的
+split-K 计划改道：`Q5K_SK→Q5K_X4`、`Q6K_SK→Q6K_X4`、`Q6K_DP4A_SK→Q6K_DP4A`、
+`Q80_TINY_SK→Q80`。§6 把 tiny-n_out 门槛提到 2048 之后，qwen4exp 的 Q8_0 旁路矩阵都选
+`Q80_TINY_SK`，但被改道回 1-warp/row 的 Q80（`gemv_q8_0`，281 calls/token 约 28 ms）——
+split-K 的加速在默认配置下没有生效。实测：`ENGINE_DETERMINISTIC=off` 时 pin128 51.28
+ms/token，默认（on）59.61；profile 里 `gemv_q8_0_sk` + `zero_fill` 占大头。
+
+**改动**：
+- `include/engine/kernels.h`：新增 `gemv_q8_0_skdet`（`kGemvQ8SKDet`）。每个 block（256
+  线程 = 8 warp）持有 `rpb = 8/ksplit` 行；warp `w = rloc*ksplit + s` 算第 `s` 个 split
+  的 k 段（与原子版相同的 per-split 循环）；lane0 把部分和写入 `__shared__ float part[32]`；
+  `__syncthreads()` 后由前 `rpb` 个线程按 `k = 0..ksplit-1` 的固定次序求和写 `y[row]`。
+  没有全局 float `atomicAdd`，也不需要先 `zero_fill`（少一次启动）。grid 为
+  `(n_out + rpb - 1)/rpb`，总 block 数与原子版 `(n_out+7)/8 × ksplit` 相同。
+- `src/runner.cpp`：deterministic 时不再把 `Q80_TINY_SK` 改道 Q80（ksplit 不是 1/2/4/8
+  的显式 override 仍回退 Q80）；`Q80_TINY_SK` 分支在 deterministic 下启动
+  `gemv_q8_0_skdet`（block 256，grid `(n_out+rpb-1)/rpb`）。内核源码字符串已并入 NVRTC
+  源（`kGemvQ8SKDet`），`gemv_q8_skdet_` 句柄在模块装载时取。
+- `tests/test_gemv_skdet.cpp`（新，`build.sh` 已接线）：合成 Q8_0 行（fp16 d + 32 int8）
+  共 6 组形状（32×1024 k8、64×2048 k4、256×4096 k2、2048×4096 k2、1024×4096 k4、
+  32×512 k2）。对 float64 CPU 参考 rel_l2 ≈ 8.7e-8..1.6e-7；两次启动逐位相同；
+  与原子 split-K 内核（同算术、不同次序）一致；全部 PASS 6/6。
+
+**实测**（RTX 3060，GPU 空闲，`--ids 760,6511,314,9338,369 --ctx 1024 --no-interactive
+--expert-pin-file build\q4_pin128.json --expert-pin-top 128`）：
+
+| 配置 | n | decode ms/token | tok/s | 生成 |
+|---|---|---|---|---|
+| 改前默认（deterministic on） | 16 | 59.61 | 17 | `34373 3296 3296 631 …` |
+| 改前 `ENGINE_DETERMINISTIC=off` | 16 | 51.28 | 20 | 同上 |
+| 改后默认 | 16 | 43.31 / 43.49 | 23 | 同上（逐位一致） |
+| 改后默认，重复 3 次 | 24 | 43.04 / 42.87 / 42.98 | 23 | 3 次逐位相同 |
+| 改后 `ENGINE_DETERMINISTIC=off` | 24 | 47.31 | 21 | 与 on 逐位一致 |
+
+- 43.31 vs 59.61 = **1.38×**；pin128 相对默认 auto（168.81，§6）≈ **3.9×**。
+  改后默认（deterministic on）比改前 off 还快（43.3 vs 51.3）：新内核省掉了 281 次
+  `zero_fill`，也避免了原子争用。
+- `ENGINE_KPROF=1`（n=8）：`gemv_q8_0_skdet` 19.11 ms / 281 calls（28.3%）；`zero_fill`
+  361 → 80 calls（14.06 → 3.28 ms）；total GPU time 80.02 → 67.43 ms。`gemv_q8_0_sk` 不再出现。
+- `build\test_gemv.exe` 回归（fixtures）：4 项 PASS（rel_l2 3e-7..5e-7）。
+  Qwen3.5-9B-Q5_K_M `--ids 760,6511,314,9338,369 --n 8 --ctx 512`：prefill 233.7 ms，
+  decode 23.77 ms/token，gen `11751 13 198 760 6511 314 9338 369`（smoke）。
+- 复现：上述命令直接跑（默认即 on）；对照 `ENGINE_DETERMINISTIC=off`。
+  内核测试：`bash build.sh test_gemv_skdet.exe && build\test_gemv_skdet.exe`。

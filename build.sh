@@ -75,3 +75,4 @@ build tests/test_norm_resolve.cpp test_norm_resolve.exe
 build tests/test_cuda_precheck.cpp test_cuda_precheck.exe
 build tests/test_quant_iq.cpp test_quant_iq.exe
 build tests/test_moe_fused_iq4.cpp test_moe_fused_iq4.exe
+build tests/test_gemv_skdet.cpp test_gemv_skdet.exe
