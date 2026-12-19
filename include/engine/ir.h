@@ -145,13 +145,6 @@ class Model {
   int n_layer = 0, hidden = 0, ffn = 0;
   uint64_t vocab = 0;
   int64_t ctx_train = 0;
-  int mtp_layers = 0;
-  // Multi-token-prediction ("nextn") block: a full attention+FFN layer past the
-  // transformer stack that drafts token p+2 from (h_p, emb(t_{p+1})).  Only the
-  // block index and a layer descriptor are needed; the tensor descriptors stay in
-  // `tensors` with their original roles.
-  int mtp_block = -1;
-  LayerDesc mtp_desc;
   std::map<std::string, uint64_t> quant_mix;
   AttnDesc attn;
   MoEDesc moe;

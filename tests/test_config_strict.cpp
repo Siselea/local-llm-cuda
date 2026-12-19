@@ -61,33 +61,6 @@ std::string build_path(const std::string& name) {
   return (std::filesystem::path(g_tmp_dir) / name).string();
 }
 
-void check_float_options() {
-  std::printf("-- float options must be finite\n");
-  const char* keys[] = {"default_temperature", "default_top_p", "default_repeat_penalty"};
-  for (const char* key : keys) {
-    const std::string label = std::string(key) + "=";
-    check((label + "0.6 accepted").c_str(), set_ok(key, "0.6"));
-    check((label + "0.6 value").c_str(), Config::get().get_double(key) == 0.6);
-    check((label + "nan rejected").c_str(), !set_ok(key, "nan"));
-    check((label + "NaN rejected").c_str(), !set_ok(key, "NaN"));
-    check((label + "-nan rejected").c_str(), !set_ok(key, "-nan"));
-    check((label + "inf rejected").c_str(), !set_ok(key, "inf"));
-    check((label + "-inf rejected").c_str(), !set_ok(key, "-inf"));
-    check((label + "Infinity rejected").c_str(), !set_ok(key, "Infinity"));
-    check((label + "1e999 rejected").c_str(), !set_ok(key, "1e999"));
-    check((label + "garbage rejected").c_str(), !set_ok(key, "abc"));
-    check((label + "trailing junk rejected").c_str(), !set_ok(key, "0.5x"));
-    check((label + "range out rejected").c_str(), !set_ok(key, "1e6"));
-  }
-  // A rejected value must not corrupt the previous good value.
-  check("rejected NaN keeps previous value",
-        set_ok("default_temperature", "0.7") && !set_ok("default_temperature", "nan") &&
-            Config::get().get_double("default_temperature") == 0.7);
-  // get_int() on a float option must stay a plain truncation of the finite value.
-  check("float get_int truncates", set_ok("default_temperature", "0.75") &&
-                                       Config::get().get_int("default_temperature") == 0);
-}
-
 void check_int_and_bool_validation() {
   std::printf("-- int/bool options reject non-numbers\n");
   check("ctx=128 accepted", set_ok("ctx", "128") && Config::get().get_int("ctx") == 128);
@@ -209,7 +182,6 @@ int main(int argc, char** argv) {
       std::filesystem::create_directories(g_tmp_dir, ec);
     }
   }
-  check_float_options();
   check_int_and_bool_validation();
   check_include_chain();
   std::error_code ec;

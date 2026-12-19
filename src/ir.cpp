@@ -232,42 +232,6 @@ Model build_from_gguf(const gguf::Model& g) {
     m.tensors.push_back(std::move(d));
   }
 
-  // MTP / nextn blocks are not transformer layers (spec §1.2).
-  std::vector<int> mtp;
-  for (const auto& t : m.tensors)
-    if (t.layer >= 0 && t.name.find(".nextn.") != std::string::npos) mtp.push_back(t.layer);
-  // Cross-check against the metadata key (both qwen35 and qwen35moe export it).
-  const int64_t nextn_meta = meta_int(g, m.arch, "nextn_predict_layers", 0);
-  if (!mtp.empty()) {
-    std::sort(mtp.begin(), mtp.end());
-    mtp.erase(std::unique(mtp.begin(), mtp.end()), mtp.end());
-    m.mtp_layers = static_cast<int>(mtp.size());
-    m.n_layer = std::min(m.n_layer, mtp.front());
-    // descriptor of the MTP block (its tensors get Role::OTHER below, so count the
-    // expert slabs by name now).  The MTP layer is always a full-attention layer
-    // regardless of the main stack's full_attention_interval: it carries
-    // attn_q/attn_k/attn_v/attn_output + a dense FFN or MoE.
-    m.mtp_block = mtp.front();
-    m.mtp_desc.index = m.mtp_block;
-    m.mtp_desc.kind = "attn";
-    for (const auto& t : m.tensors) {
-      if (t.layer != m.mtp_block) continue;
-      ++m.mtp_desc.n_tensors;
-      if (t.name.find("_exps.weight") != std::string::npos) ++m.mtp_desc.n_expert_tensors;
-    }
-    for (auto& t : m.tensors)
-      if (t.layer >= m.n_layer) t.role = Role::OTHER;
-    m.warnings.push_back("MTP head detected on blocks; excluded from " +
-                         std::to_string(m.n_layer) + " layers");
-    if (nextn_meta > 0 && nextn_meta != static_cast<int64_t>(m.mtp_layers))
-      m.warnings.push_back("nextn_predict_layers=" + std::to_string(nextn_meta) +
-                           " but " + std::to_string(m.mtp_layers) +
-                           " block(s) carry .nextn. tensors");
-  } else if (nextn_meta > 0) {
-    m.warnings.push_back("nextn_predict_layers=" + std::to_string(nextn_meta) +
-                         " but no .nextn. tensors were found");
-  }
-
   m.layers.resize(static_cast<size_t>(m.n_layer));
   for (int i = 0; i < m.n_layer; ++i) m.layers[i].index = i;
   for (const auto& t : m.tensors) {

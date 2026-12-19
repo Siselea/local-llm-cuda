@@ -19,13 +19,10 @@
 #include "engine/cpu_matvec.h"
 #include "engine/cuda.h"
 #include "engine/fp16.h"
-#include "engine/ges.h"
-#include "engine/ges_energy.h"
 #include "engine/json_parse.h"
 #include "engine/kernels.h"
 #include "engine/q4km_kernels.h"
 #include "engine/qwen4_kernels.h"
-#include "engine/moe_offload.h"
 #include "engine/norm_resolve.h"
 #include "engine/st.h"
 
@@ -709,8 +706,6 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   k_gemvf32_ = mod_->kernel("gemv_f32");
   k_moegateup_ = mod_->kernel("moe_gateup_silu");
   k_modeown_ = mod_->kernel("moe_down_scatter");
-  k_moegateup_ges_ = mod_->kernel("moe_gateup_silu_ges");
-  k_modeown_ges_ = mod_->kernel("moe_down_scatter_ges");
   k_moeroute_ = mod_->kernel("moe_route");
   k_expert_trace_ = mod_->kernel("expert_trace_topk");
   k_zerofill_ = mod_->kernel("zero_fill");
@@ -1064,7 +1059,6 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
   for (const auto& w : ir_.warnings) std::fprintf(stderr, "[warn] %s\n", w.c_str());
   try {
     load_weights();
-    wire_expert_offload();
   } catch (const std::exception& e) {
     const std::string variant = ir_.ssm.variant != "none"
                                     ? "hybrid-ssm/" + ir_.ssm.variant
@@ -1273,22 +1267,6 @@ DenseRunner::DenseRunner(const std::string& path, int max_seq, Container contain
     slot_w_ = cuda::Buffer(route_slots * 4);
     route_slots_zeroed_ = false;
     moe_gact_ = cuda::Buffer(route_slots * static_cast<size_t>(expert_inter_) * 4);
-  }
-  // MTP / speculative-decoding block (only in models that ship a `nextn` layer).
-  // Loaded last: the shared output head and every activation buffer already exist, so
-  // the measured free VRAM decides GPU vs host placement of the MTP experts.
-  // MTP tri-state: `on` loads the draft block eagerly; `auto` (default) leaves it
-  // unloaded because the verify batch is not token-identical to plain greedy yet.
-  if (ir_.mtp_block >= 0) {
-    const engine::config::MtpMode mtp_mode = engine::config::mtp_mode();
-    if (mtp_mode == engine::config::MtpMode::On) {
-      load_mtp();
-    } else if (mtp_mode == engine::config::MtpMode::Auto) {
-      std::fprintf(stderr,
-                   "[mtp] auto disabled: verify path is not token-equivalent yet "
-                   "(use --mtp on); measured zh +24.6%% / en +7.0%% / repeat +5.0%% "
-                   "(docs/reports/MTP-V012.md)\n");
-    }
   }
 }
 
@@ -1812,78 +1790,6 @@ DenseRunner::~DenseRunner() {
   }
   cuda::kprof_dump();
   prof_acc::dump();
-  ges_write_report();
-}
-
-// ---- GES setup: read the config, build the scheduler and the NVML monitor -----------
-void DenseRunner::ges_init() {
-  ges_inited_ = true;
-  auto& cfg = engine::config::Config::get();
-  const std::string mode_str = cfg.get_string("ges_mode");
-  ges::Mode mode = ges::Mode::Off;
-  if (!ges::parse_mode(mode_str, &mode)) {
-    std::fprintf(stderr,
-                 "[ges] unknown ges_mode '%s' - GES disabled (off|performance|balanced|energy)\n",
-                 mode_str.c_str());
-    mode = ges::Mode::Off;
-  }
-  ges_mode_ = mode;
-  if (mode == ges::Mode::Off) return;
-  ges_credit_cfg_ = static_cast<int>(cfg.get_int("ges_credit"));
-  ges_feedback_ = cfg.get_bool("ges_feedback");
-  ges_energy_ = cfg.get_bool("ges_energy");
-  if (mode == ges::Mode::Energy && !ges_energy_) {
-    ges_energy_ = true;  // the energy controller has no metric without power samples
-    std::fprintf(stderr, "[ges] energy mode enables NVML power sampling\n");
-  }
-  ges_report_ = cfg.get_string("ges_report");
-  if (k_moegateup_ges_ == nullptr || k_modeown_ges_ == nullptr) {
-    std::fprintf(stderr, "[ges] *_ges kernels missing from the CUDA module - GES disabled\n");
-    ges_mode_ = ges::Mode::Off;
-    return;
-  }
-  ges::Hardware hw;
-  const cuda::DeviceInfo& di = cuda::device_info();
-  if (di.sm_count > 0) hw.sm_count = di.sm_count;
-  hw.max_ctas_per_sm = 8;
-  hw.dram_bw_gbps = 360.0;
-  ges::SchedulerConfig sc;
-  sc.mode = mode;
-  sc.hw = hw;
-  ges_sched_.configure(sc);
-  ges_prof_.reset(static_cast<int>(ir_.moe.n_expert));
-  std::fprintf(stderr,
-               "[ges] mode=%s sm=%d cta_capacity=%lld credit=%d feedback=%d energy=%d report=%s\n",
-               ges::mode_name(mode), hw.sm_count,
-               static_cast<long long>(hw.cta_capacity()), ges_credit_cfg_,
-               ges_feedback_ ? 1 : 0, ges_energy_ ? 1 : 0,
-               ges_report_.empty() ? "(none)" : ges_report_.c_str());
-}
-
-// One JSON line of GES observability, written at shutdown when ges_report is set.
-void DenseRunner::ges_write_report() {
-  if (ges_report_.empty() || ges_layers_ == 0) return;
-  char head[512];
-  std::snprintf(head, sizeof(head),
-                "{\"mode\":\"%s\",\"layers\":%lld,\"slots\":%lld,\"ctas_issued\":%lld,"
-                "\"ctas_credit\":%lld,\"ms\":%.4f,\"gate_up_ms\":%.4f,\"down_ms\":%.4f,"
-                "\"last_credit\":%d,\"last_power_w\":%.2f,",
-                ges::mode_name(ges_mode_), ges_layers_, ges_slots_, ges_ctas_issued_,
-                ges_ctas_credit_, ges_ms_, ges_gu_ms_, ges_dn_ms_, ges_last_credit_,
-                ges_last_power_w_);
-  std::string out = head;
-  out += "\"scheduler\":" + ges::scheduler_stats_json(ges_sched_) + ",";
-  out += "\"controller\":" + ges::controller_stats_json(ges_ctrl_) + ",";
-  out += "\"energy\":" + ges::energy_snapshot_json(ges_energy_acc_.snapshot()) + "}";
-  std::ofstream f(ges_report_);
-  if (!f) {
-    std::fprintf(stderr, "[ges] cannot write report '%s'\n", ges_report_.c_str());
-    return;
-  }
-  f << out << "\n";
-  std::fprintf(stderr, "[ges] report %s: layers=%lld avg_layer=%.3fms %s\n", ges_report_.c_str(),
-               ges_layers_, ges_layers_ > 0 ? ges_ms_ / static_cast<double>(ges_layers_) : 0.0,
-               out.c_str());
 }
 
 DenseRunner::ExpertPlacement DenseRunner::debug_expert_placement(int layer) const {
@@ -3290,54 +3196,6 @@ void DenseRunner::set_position(int start_pos) {
   pos_dev_.upload_async(&pos_host_, 4);
 }
 
-// ---- prefix-cache recurrent-state snapshot (single slot; hybrid models) -----
-// The slot buffers + per-layer save/restore helpers live in src/mtp.cpp (they were
-// introduced for speculative-decoding rollback); the server reuses them for
-// multi-turn prefix caching.  Only the gated-delta-net layers have recurrent state,
-// the attention KV cache is position-addressed and needs no copy (prefix KV is
-// reused in place, stale entries beyond the cached length are overwritten before
-// they are ever read).
-size_t DenseRunner::prefix_state_bytes() const {
-  if (ir_.ssm.variant == "none") return 0;
-  int n_linear = 0;
-  for (const auto& L : layers_)
-    if (L.is_linear) ++n_linear;
-  if (n_linear == 0) return 0;
-  const size_t rec = static_cast<size_t>(ir_.ssm.n_value_head) * ir_.ssm.value_head_dim *
-                     ir_.ssm.key_head_dim * 4;
-  const size_t conv =
-      static_cast<size_t>(ir_.ssm.conv_kernel - 1) * ir_.ssm.conv_dim * 4;
-  return static_cast<size_t>(n_linear) * (rec + conv);
-}
-
-bool DenseRunner::prefix_state_save(int slot) {
-  if (slot < 0) return false;
-  if (ir_.ssm.variant == "none") return true;  // pure attention: KV is enough
-  try {
-    ensure_ssm_slots(slot + 1);
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "[prefix] ssm slot allocation failed: %s\n", e.what());
-    return false;
-  }
-  if (slot >= ssm_slots_) return false;
-  for (int i = 0; i < ir_.n_layer; ++i) {
-    if (!layers_[i].is_linear) continue;
-    ssm_save_conv(i, slot);
-    ssm_save_rec(i, slot);
-  }
-  cuda::stream_sync();
-  return true;
-}
-
-bool DenseRunner::prefix_state_restore(int slot) {
-  if (slot < 0) return false;
-  if (ir_.ssm.variant == "none") return true;
-  if (slot >= ssm_slots_) return false;
-  ssm_restore(slot);
-  cuda::stream_sync();
-  return true;
-}
-
 // layers + final norm + lm_head, no host synchronization (graph-capturable)
 void DenseRunner::run_pipeline(int n, int start_pos, bool last_row_only) {
   n_tokens_cur_ = n;
@@ -3473,10 +3331,6 @@ void DenseRunner::run_pipeline(int n, int start_pos, bool last_row_only) {
     cublas::gemm_f32_nt(1, vocab_, hidden_, static_cast<const float*>(hn_.data()),
                         static_cast<const float*>(w_lm_.data()),
                         static_cast<float*>(logits_.data()));
-  } else if (verify_multi_head_ && lm_head_qt_.valid) {
-    // Speculative verification needs one arg-max per row.  Keep the quantized head and
-    // run the multi-row GEMM instead of materialising the f32 head (2 GB on the 35B).
-    matmul(lm_head_qt_, n, hn_, logits_);
   } else {
     if (w_lm_.data() == nullptr) w_lm_ = upload(lm_head_f32());
     cublas::gemm_f32_nt(n, vocab_, hidden_, static_cast<const float*>(hn_.data()),
@@ -3606,27 +3460,6 @@ std::vector<float> DenseRunner::forward_impl(const std::vector<int>& tokens, int
   set_position(start_pos);
   // a fresh sequence must start from an empty recurrent state
   if (start_pos == 0 && ir_.ssm.variant != "none") reset_kv_and_states();
-  if (verify_multi_head_) {
-    // Speculative verification: one batch forward over the candidate tokens, then the
-    // arg-max of every row.  The per-row arg-maxes are all the accept rule needs and
-    // keeping them on the host avoids a full logits download per row.
-    run_pipeline(n, start_pos, /*last_row_only=*/false);
-    cuda::stream_sync();
-    const size_t need = static_cast<size_t>(n) * static_cast<size_t>(vocab_) * 4;
-    if (mtp_pin_.size() < need) mtp_pin_.resize(need);
-    logits_.download_async(mtp_pin_.data(), need);
-    cuda::stream_sync();
-    verify_argmax_.assign(static_cast<size_t>(n), -1);
-    const float* base = static_cast<const float*>(mtp_pin_.data());
-    for (int r = 0; r < n; ++r) {
-      const float* row = base + static_cast<size_t>(r) * static_cast<size_t>(vocab_);
-      int best = 0;
-      for (int i = 1; i < vocab_; ++i)
-        if (row[i] > row[best]) best = i;
-      verify_argmax_[static_cast<size_t>(r)] = best;
-    }
-    return {};
-  }
   const auto fwd_t_pre = std::chrono::steady_clock::now();
   const bool acc_tok = prof_acc::counting(n);
   if (acc_tok) prof_acc::pre_ms += prof_acc::since(acc_t_entry);
@@ -3836,127 +3669,6 @@ bool DenseRunner::gemv_typed(const std::string& type, const void* W, int n_out, 
   void* args[] = {&pw, &px, &py, &nin, &nout};
   cuda::launch(fn, (n_out + 7) / 8, 1, 1, 256, 1, 1, 0, args);
   return true;
-}
-
-// Wire the MoE expert-offload runtime into the model loader.  Every
-// (layer, expert) host source - the fused gate|up|down quantized slices - is
-// registered as a *lazy file descriptor* (no host copy, no I/O at load time);
-// the runtime reads an expert into its small shared pinned staging pool only
-// when a forward pass acquires it.  Purely additive: every failure mode
-// degrades to "no offload" with a warning instead of aborting, and with
-// moe_offload=false nothing here runs at all.
-void DenseRunner::wire_expert_offload() {
-  if (!moe_offload_on_) {
-    std::fprintf(stderr, "[offload] moe_offload=false - expert offload runtime not created\n");
-    return;
-  }
-  const std::map<int, uint64_t> per_layer = ir_.expert_bytes_per_layer();
-  const int ne = ir_.moe.n_expert;
-  if (per_layer.empty() || ne <= 0) {
-    std::fprintf(stderr, "[offload] model has no MoE experts - nothing to register\n");
-    return;
-  }
-  if (container_ == Container::Safetensors) {
-    std::fprintf(stderr,
-                 "[offload] safetensors container: expert registration is GGUF-only "
-                 "for now - skipping (expert compute unaffected)\n");
-    return;
-  }
-  auto g = std::static_pointer_cast<gguf::Model>(gguf_);
-  moe_offload::OffloadConfig oc;
-  oc.hot_budget_bytes = static_cast<size_t>(moe_hot_mb_) << 20;
-  oc.warm_budget_bytes = static_cast<size_t>(moe_warm_mb_) << 20;
-  oc.prefetch_depth = moe_prefetch_depth_;
-  try {
-    moe_offload_rt_ = std::make_unique<moe_offload::MoeOffloadRuntime>(oc);
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "[offload] runtime init failed (%s) - continuing without offload\n",
-                 e.what());
-    moe_offload_rt_.reset();
-    return;
-  }
-  auto find_t = [&g](const std::string& nm) -> const gguf::TensorInfo* {
-    for (const auto& t : g->tensors)
-      if (t.name == nm) return &t;
-    return nullptr;
-  };
-  long long n_reg = 0, n_bytes = 0;
-  long long n_max_expert = 0;   // largest registered expert blob (pool slot size)
-  int n_skip = 0;
-  // Tensor-name helper mirroring load_weights()'s L (GGUF: blk.N.suffix;
-  // safetensors containers are gated off before this point).
-  const auto L = [&](int i, const char* suffix) -> std::string {
-    return g ? ("blk." + std::to_string(i) + "." + suffix)
-             : ("model.layers." + std::to_string(i) + "." + suffix);
-  };
-  for (const auto& kv : per_layer) {
-    const int layer = kv.first;
-    const gguf::TensorInfo* tg = find_t(L(layer, "ffn_gate_exps.weight"));
-    const gguf::TensorInfo* tu = find_t(L(layer, "ffn_up_exps.weight"));
-    const gguf::TensorInfo* td = find_t(L(layer, "ffn_down_exps.weight"));
-    if (!tg || !tu || !td || tg->nbytes == 0 || tu->nbytes == 0 || td->nbytes == 0 ||
-        tg->nbytes % ne != 0 || tu->nbytes % ne != 0 || td->nbytes % ne != 0) {
-      std::fprintf(stderr,
-                   "[offload] layer %d: expert tensors missing or not per-expert divisible "
-                   "- layer skipped\n", layer);
-      ++n_skip;
-      continue;
-    }
-    const size_t qg = static_cast<size_t>(tg->nbytes / ne);
-    const size_t qu = static_cast<size_t>(tu->nbytes / ne);
-    const size_t qd = static_cast<size_t>(td->nbytes / ne);
-    const long long base_g = static_cast<long long>(g->data_offset + tg->offset);
-    const long long base_u = static_cast<long long>(g->data_offset + tu->offset);
-    const long long base_d = static_cast<long long>(g->data_offset + td->offset);
-    // Descriptor-only registration: the bytes stay in the GGUF and are read
-    // lazily into the runtime's shared staging pool, so enabling moe_offload no
-    // longer pins the whole expert set at load (13.8 GiB for the 35B models,
-    // which failed in cuMemAllocHost).  Probe the file once per layer so a
-    // missing/unreadable model still degrades to "no offload" up front.
-    {
-      std::ifstream probe(g->path, std::ios::binary);
-      if (!probe) {
-        std::fprintf(stderr, "[offload] cannot open %s for expert registration\n",
-                     g->path.c_str());
-        ++n_skip;
-        continue;
-      }
-    }
-    bool ok = true;
-    for (int e = 0; e < ne && ok; ++e) {
-      std::vector<moe_offload::ExpertSourceSegment> segs;
-      segs.reserve(3);
-      segs.push_back({g->path, base_g + static_cast<long long>(qg) * e, qg});
-      segs.push_back({g->path, base_u + static_cast<long long>(qu) * e, qu});
-      segs.push_back({g->path, base_d + static_cast<long long>(qd) * e, qd});
-      try {
-        moe_offload_rt_->register_expert_source(layer, e, segs);
-      } catch (const std::exception& ex) {
-        std::fprintf(stderr,
-                     "[offload] layer %d expert %d: register failed (%s) - layer skipped\n",
-                     layer, e, ex.what());
-        ok = false;
-      }
-    }
-    if (ok) {
-      moe_offload_rt_->set_layer_layout(layer, ne, qg, qu, qd);
-      n_reg += ne;
-      n_bytes += static_cast<long long>(qg + qu + qd) * ne;
-      if (static_cast<long long>(qg + qu + qd) > n_max_expert) n_max_expert = qg + qu + qd;
-    } else {
-      ++n_skip;
-    }
-  }
-  // The pinned footprint is the shared staging pool, not the model.
-  const int pool_slots = std::max(2, moe_prefetch_depth_ + 2);
-  std::fprintf(stderr,
-               "[offload] registered %lld lazy expert sources (%.1f MiB) over %d layers "
-               "(skipped %d); pinned staging stays O(pool): %d slots x %.1f MiB = %.1f MiB; "
-               "hot=%d MiB warm=%d MiB prefetch_depth=%d\n",
-               n_reg, n_bytes / 1048576.0, static_cast<int>(per_layer.size()), n_skip,
-               pool_slots, static_cast<double>(n_max_expert) / 1048576.0,
-               pool_slots * static_cast<double>(n_max_expert) / 1048576.0,
-               moe_hot_mb_, moe_warm_mb_, moe_prefetch_depth_);
 }
 
 void DenseRunner::matvec_f32_ptr(const void* W, int n_out, int n_in, cuda::Buffer& in,
@@ -4357,23 +4069,6 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
     std::fprintf(stderr, "\n");
   }
   if (kDebug) std::fprintf(stderr, "[dbg]  moe: routing done\n");
-  // t9: feed the offload prefetch predictor with this layer's routing decision
-  // and start pulling the experts it predicts for the next layer.  observe() is
-  // pure bookkeeping; the prefetch issues its H2D copies on the runtime's own
-  // copy stream and never blocks this thread on them (when the shared staging
-  // pool has no free slot the prefetch is skipped and counted in stats).
-  if (moe_offload_rt_ != nullptr) {
-    if (!use_dev && !route.empty()) {
-      std::vector<int> offload_ids;
-      offload_ids.reserve(route.size() * static_cast<size_t>(topk));
-      for (int t = 0; t < n_tokens; ++t)
-        for (const auto& pr2 : route[t]) offload_ids.push_back(pr2.first);
-      if (!offload_ids.empty())
-        moe_offload_rt_->observe(layer, offload_ids.data(),
-                                 static_cast<int>(offload_ids.size()));
-    }
-    moe_offload_rt_->prefetch_next_layer(layer);
-  }
   // GPU-resident layer: no host round trip to hide, so the shared-expert block is
   // issued here (CPU-resident layers already issued it before their single sync).
   if (!any_cpu_pre) run_shared_block();
@@ -4383,20 +4078,6 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
                                                             : ((gpu_experts_ < 0) ? ne : std::min(gpu_experts_, ne));
   const bool any_cpu = gpu_n < ne &&
                        (static_cast<int>(L.host_gate.size()) == ne || !L.h_gate_bytes.empty());
-  // t9: lazy expert offload.  When the loader registered this layer's expert
-  // sources with the offload runtime, CPU-placed experts are pulled through the
-  // GPU on demand (offload_expert below): the runtime stages the expert's bytes
-  // from the GGUF into its shared pinned pool and copies them to a device slot.
-  // Everything degrades to the existing host paths when the runtime is absent,
-  // the layer has no sources, or the expert type is unsupported.
-  moe_offload::LayerLayout offload_ll;
-  const auto offload_type_ok = [](const std::string& t) {
-    return t == "Q4_K" || t == "Q5_K" || t == "Q6_K" || t == "Q8_0";
-  };
-  const bool offload_layer =
-      moe_offload_rt_ != nullptr && !L.h_gate_bytes.empty() &&
-      offload_type_ok(L.h_type_g) && offload_type_ok(L.h_type_u) &&
-      offload_type_ok(L.h_type_d) && moe_offload_rt_->layer_layout(layer, &offload_ll);
   // Pinned staging: pageable copies on WDDM cost ~2 ms each regardless of size,
   // which dominated the per-CPU-layer cost (4-5 copies x 9 layers).
   float* xout_host = nullptr;
@@ -4443,9 +4124,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   // whose experts all live on the host never reads it from the device.  The two
   // cuMemcpyHtoD calls are synchronous and on WDDM they flush the queue, so issuing
   // them for every CPU layer cost a hidden wait per layer.
-  // t9: an offload layer consumes the routing table from the device even when no
-  // expert of it is GPU-resident, so the table has to be uploaded for it too.
-  if (!all_idx.empty() && (gpu_n > 0 || offload_layer)) {
+  if (!all_idx.empty() && gpu_n > 0) {
     // Pinned staging + async copies: a synchronous cuMemcpyHtoD flushes the WDDM queue,
     // which cost two queue flushes per host-routed GPU layer (Coder).  The staging
     // buffers are members and are only rewritten by the next run_moe call, which is
@@ -4461,113 +4140,6 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   const int* d_idx_base = static_cast<const int*>(d_idx_.data());
   const float* d_w_base = static_cast<const float*>(d_w_.data());
 
-  // t9: serve one CPU-placed expert from the MoE offload runtime.  The runtime
-  // hands back a device blob laid out gate|up|down; the three QTensor views
-  // below point into it and the exact same gather -> gate/up -> silu -> down ->
-  // scatter sequence the GPU-resident path runs is replayed, so the expert math
-  // does not change - only where the weights live.  Returns false (nothing
-  // issued, no reference taken) when the runtime has no device bytes for
-  // (layer, e); the caller then keeps the host path.
-  auto offload_expert = [&](int e, int mrows) -> bool {
-    // Model-wide latch: when the GPU expert math cannot run for these quantized
-    // views (a model without dense quantized tensors has no dequant scratch, so
-    // matmul above the m==1 GEMV path throws), retrying once per expert per layer
-    // would throw through the whole token loop.  One failed attempt disables the
-    // fast path for the rest of the run; the host path takes over.
-    if (!moe_offload_math_ok_) return false;
-    const void* blob = moe_offload_rt_->acquire(layer, e);
-    if (blob == nullptr) {
-      static bool warned = false;
-      if (!warned) {
-        warned = true;
-        std::fprintf(stderr,
-                     "[offload] layer %d expert %d: no device bytes (unregistered or read "
-                     "failed) - using the host expert path\n", layer, e);
-      }
-      return false;
-    }
-    // One acquire, exactly one release: the guard covers the normal return and
-    // any exception thrown while issuing the kernels (never leaks a reference).
-    struct RefGuard {
-      moe_offload::MoeOffloadRuntime* rt;
-      int layer;
-      int expert;
-      ~RefGuard() { rt->release(layer, expert); }
-    } guard{moe_offload_rt_.get(), layer, e};
-    // The gather -> gate/up -> silu -> down -> scatter sequence can refuse to run
-    // (matmul throws when the model has no dequant scratch for a multi-token
-    // quantized GEMM).  Nothing is accumulated before the final scatter, so a
-    // throw leaves no partial contribution behind: catch, latch and let the host
-    // path compute this expert.
-    bool issued = true;
-    try {
-    const unsigned char* base = static_cast<const unsigned char*>(blob);
-    const int n_out[3] = {expert_inter_, expert_inter_, hidden_};
-    const int n_in[3] = {hidden_, hidden_, expert_inter_};
-    const std::string types[3] = {L.h_type_g, L.h_type_u, L.h_type_d};
-    const int bbs[3] = {L.h_bb_g, L.h_bb_u, L.h_bb_d};
-    const int bes[3] = {L.h_be_g, L.h_be_u, L.h_be_d};
-    // Per-layer layout recorded by the loader (expert-major gate|up|down slabs).
-    const size_t offs[3] = {0, offload_ll.gate_bytes,
-                            offload_ll.gate_bytes + offload_ll.up_bytes};
-    QTensor w[3];
-    for (int p = 0; p < 3; ++p) {
-      w[p].type = types[p];
-      w[p].block_bytes = bbs[p];
-      w[p].block_elems = bes[p];
-      w[p].n_out = n_out[p];
-      w[p].n_in = n_in[p];
-      w[p].valid = true;
-      w[p].raw = base + offs[p];
-    }
-    {
-      int width = hidden_;
-      void* ps = hn_.data();
-      void* pd = gx_.data();
-      void* pi = const_cast<int*>(d_idx_base + exp_off[static_cast<size_t>(e)]);
-      void* args[] = {&ps, &pd, &pi, &width};
-      cuda::launch(k_gather_, mrows, 1, 1, 128, 1, 1, 0, args);
-    }
-    matmul(w[0], mrows, gx_, ggate_);
-    matmul(w[1], mrows, gx_, gup_);
-    {
-      long long total = static_cast<long long>(mrows) * expert_inter_;
-      void* pg = ggate_.data();
-      void* pu = gup_.data();
-      void* pa = gact_.data();
-      void* args[] = {&pg, &pu, &pa, &total};
-      cuda::launch(k_silu_, static_cast<int>((total + 255) / 256), 1, 1, 256, 1, 1, 0, args);
-    }
-    matmul(w[2], mrows, gact_, gdown_);
-    {
-      int width = hidden_;
-      void* pd = xout_.data();
-      void* ps = gdown_.data();
-      void* pi = const_cast<int*>(d_idx_base + exp_off[static_cast<size_t>(e)]);
-      void* pw = const_cast<float*>(d_w_base + exp_off[static_cast<size_t>(e)]);
-      void* args[] = {&pd, &ps, &pi, &pw, &width};
-      cuda::launch(k_scatter_, mrows, 1, 1, 128, 1, 1, 0, args);
-    }
-    } catch (const std::exception& ex) {
-      moe_offload_math_ok_ = false;
-      issued = false;
-      std::fprintf(stderr,
-                   "[offload] GPU expert math unavailable (%s) - falling back to the "
-                   "host expert path for the rest of the run\n", ex.what());
-    }
-    if (!issued) return false;
-    // The kernels are queued on the compute stream; the guard's release()
-    // records that point so an eviction cannot free the blob before they read it.
-    static bool traced = false;   // one line per process: proves the path is live
-    if (!traced) {
-      traced = true;
-      std::fprintf(stderr,
-                   "[offload] serving CPU-placed experts from lazily staged file sources "
-                   "(first: layer %d expert %d)\n", layer, e);
-    }
-    return true;
-  };
-
   // ---- batched host expert pass ------------------------------------------------
   // Every routed CPU expert of this layer is evaluated in two parallel regions
   // (gate+up+silu, then down).  The per-expert loop below woke the thread pool and
@@ -4577,10 +4149,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
   static const bool cpu_moe_batch = engine::config::get_bool("cpu_moe_batch");
   const bool cpu_quant_host = any_cpu && !L.h_gate_bytes.empty() && hn_host != nullptr;
   bool cpu_batched = false;
-  // t9: with offload sources for this layer the per-expert loop below must see
-  // the CPU-placed experts (it can serve them from the GPU), so the batched host
-  // pass is skipped and the loop keeps its per-expert fallbacks.
-  if (cpu_quant_host && cpu_moe_batch && !offload_layer &&
+  if (cpu_quant_host && cpu_moe_batch &&
       !ENGINE_ENV_ON("ENGINE_EXPERT_ARENA")) {
     const int inter = expert_inter_;
     const std::size_t g_slab_g = static_cast<std::size_t>(inter) * hidden_ / L.h_be_g * L.h_bb_g;
@@ -4721,89 +4290,6 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
         const int slots_per_launch =
             det_down ? std::max(topk, (moe_slots_per_launch(topk) / topk) * topk)
                      : moe_slots_per_launch(1);
-        // ---- GES (GPU Energy Super): per-expert CTA budgets on the fused decode path.
-        // Off unless ges_mode is set.  Only the host-routed path (this branch) is
-        // covered; the deterministic down kernel (k_modeown_det_) has no budget
-        // argument, so GES needs deterministic = off (or a non-det kernel).
-        if (!ges_inited_) ges_init();
-        const int tiles_gu = (expert_inter_ + 7) / 8;
-        const int tiles_dn = (hidden_ + 7) / 8;
-        bool ges_here = ges_mode_ != ges::Mode::Off && !det_down && tiles_gu > 0 &&
-                        tiles_dn > 0 && nact <= slots_per_launch;
-        if (ges_mode_ != ges::Mode::Off && det_down) {
-          static bool ges_det_warned = false;
-          if (!ges_det_warned) {
-            ges_det_warned = true;
-            std::fprintf(stderr,
-                         "[ges] deterministic=on selects the det down kernel (no CTA budget) "
-                         "- GES stays inactive; set deterministic=off to enable it\n");
-          }
-        }
-        ges::LayerWorkload ges_wl;
-        ges::Allocation ges_alloc;
-        std::vector<int> ges_budget_dn;
-        int ges_credit_this = 0;
-        int ges_max_gu = tiles_gu, ges_max_dn = tiles_dn;
-        if (ges_here) {
-          ges_wl.layer = layer;
-          ges_wl.n_experts = ne;
-          ges_wl.n_slots = nact;
-          ges_wl.slot_expert = slot_expert.data();
-          ges_wl.hidden = hidden_;
-          ges_wl.inter = expert_inter_;
-          ges_wl.quant_bits = 4;
-          ges_wl.tiles = tiles_gu;
-          if (!ges_ctrl_inited_) {
-            ges_ctrl_inited_ = true;
-            int init_credit = ges_sched_.policy_credit(nact, tiles_gu);
-            if (ges_credit_cfg_ > 0) init_credit = ges_credit_cfg_;
-            if (ges_mode_ == ges::Mode::Performance) init_credit = nact * tiles_gu;
-            ges_ctrl_.begin(nact, nact * tiles_gu, init_credit);
-            if (ges_energy_) {
-              ges_nvml_ok_ = ges_nvml_.open(0);
-              if (!ges_nvml_ok_)
-                std::fprintf(stderr, "[ges] NVML unavailable (%s) - energy sampling off\n",
-                             ges_nvml_.error().c_str());
-            }
-          }
-          int credit = nact * tiles_gu;
-          if (ges_mode_ != ges::Mode::Performance) {
-            if (ges_credit_cfg_ > 0) credit = ges_credit_cfg_;
-            else if (ges_feedback_) credit = ges_ctrl_.total();
-            else credit = ges_sched_.policy_credit(nact, tiles_gu);
-          }
-          credit = std::min(std::max(credit, nact), nact * tiles_gu);
-          ges_credit_this = credit;
-          ges_sched_.set_credit_override(credit);
-          ges_alloc = ges_sched_.schedule(ges_wl);
-          ges_sched_.set_credit_override(0);
-          if (ges_alloc.slot_budget.size() != static_cast<size_t>(nact) ||
-              ges_alloc.total_ctas <= 0) {
-            ges_here = false;
-            std::fprintf(stderr, "[ges] schedule() returned no allocation - GES skipped\n");
-          } else {
-            ges_max_gu = 1;
-            for (int i = 0; i < nact; ++i)
-              ges_max_gu = std::max(ges_max_gu, ges_alloc.slot_budget[static_cast<size_t>(i)]);
-            ges_budget_dn.resize(static_cast<size_t>(nact));
-            ges_max_dn = 1;
-            for (int i = 0; i < nact; ++i) {
-              const double scaled = static_cast<double>(ges_alloc.slot_budget[static_cast<size_t>(i)]) *
-                                    static_cast<double>(tiles_dn) / static_cast<double>(tiles_gu);
-              int b = static_cast<int>(std::llround(scaled));
-              b = std::min(std::max(b, 1), tiles_dn);
-              ges_budget_dn[static_cast<size_t>(i)] = b;
-              ges_max_dn = std::max(ges_max_dn, b);
-            }
-            if (ges_budget_gu_.size() < static_cast<size_t>(nact) * 4) {
-              ges_budget_gu_ = cuda::Buffer(static_cast<size_t>(nact) * 4);
-              ges_budget_dn_ = cuda::Buffer(static_cast<size_t>(nact) * 4);
-            }
-            ges_budget_gu_.upload(ges_alloc.slot_budget.data(), static_cast<size_t>(nact) * 4);
-            ges_budget_dn_.upload(ges_budget_dn.data(), static_cast<size_t>(nact) * 4);
-            ges_ev0_.record();
-          }
-        }
         for (int slot0 = 0; slot0 < nact; slot0 += slots_per_launch) {
           const int chunk = std::min(slots_per_launch, nact - slot0);
           {
@@ -4814,20 +4300,8 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
             void* pa = slot_off(moe_gact_.data(),
                                 static_cast<long long>(slot0) * expert_inter_ * 4);
             int hid = hidden_, inter = expert_inter_, tg = type_g, tu = type_u;
-            if (ges_here) {
-              void* pb = slot_off(ges_budget_gu_.data(), static_cast<long long>(slot0) * 4);
-              int tiles = tiles_gu;
-              int bx = 1;
-              for (int i = slot0; i < slot0 + chunk; ++i)
-                bx = std::max(bx, ges_alloc.slot_budget[static_cast<size_t>(i)]);
-              void* gargs[] = {&pgp, &pup, &pi, &px, &pa, &hid, &inter, &tg, &tu,
-                               &pb, &tiles};
-              cuda::launch(k_moegateup_ges_, bx, chunk, 1, 256, 1, 1, 0, gargs);
-              ges_ev1_.record();
-            } else {
-              void* args[] = {&pgp, &pup, &pi, &px, &pa, &hid, &inter, &tg, &tu};
-              cuda::launch(k_moegateup_, (expert_inter_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
-            }
+            void* args[] = {&pgp, &pup, &pi, &px, &pa, &hid, &inter, &tg, &tu};
+            cuda::launch(k_moegateup_, (expert_inter_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
           }
           {
             void* pdp = slot_off(moe_dp_.data(), static_cast<long long>(slot0) * 8);
@@ -4842,73 +4316,11 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
               void* dargs[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td, &tk};
               cuda::launch(k_modeown_det_, (hidden_ + 7) / 8, chunk / topk, 1, 256, 1, 1, 0,
                            dargs);
-            } else if (ges_here) {
-              void* pb = slot_off(ges_budget_dn_.data(), static_cast<long long>(slot0) * 4);
-              int maxb = ges_max_dn;
-              void* gdargs[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td, &pb, &maxb};
-              cuda::launch(k_modeown_ges_, maxb, chunk, 1, 256, 1, 1, 0, gdargs);
             } else {
               void* args[] = {&pdp, &pi, &pw, &pa, &po, &hid, &inter, &td};
               cuda::launch(k_modeown_, (hidden_ + 7) / 8, chunk, 1, 256, 1, 1, 0, args);
             }
           }
-        }
-        if (ges_here) {
-          ges_ev2_.record();
-          ges_ev2_.synchronize();
-          const double gu_ms = ges_ev0_.elapsed_ms(ges_ev1_);
-          const double dn_ms = ges_ev1_.elapsed_ms(ges_ev2_);
-          const double layer_ms = gu_ms + dn_ms;
-          double power_w = 0.0;
-          if (ges_energy_ && ges_nvml_ok_) {
-            ges::EnergySample es;
-            if (ges_nvml_.sample(es)) {
-              ges_energy_acc_.add(es);
-              power_w = es.power_w;
-              ges_last_power_w_ = power_w;
-            }
-          }
-          long long down_ctas = 0;
-          int active_experts = 0;
-          for (int i = 0; i < nact; ++i) down_ctas += ges_budget_dn[static_cast<size_t>(i)];
-          const ges::Hardware& ghw = ges_sched_.config().hw;
-          for (int e = 0; e < ne; ++e) {
-            const int slots_e = (e < static_cast<int>(ges_alloc.expert_slots.size()))
-                                    ? ges_alloc.expert_slots[static_cast<size_t>(e)] : 0;
-            if (slots_e <= 0) continue;
-            ++active_experts;
-            const int eb = (e < static_cast<int>(ges_alloc.expert_budget.size()))
-                               ? ges_alloc.expert_budget[static_cast<size_t>(e)] : 0;
-            const int sb = slots_e > 0 ? eb / slots_e : 0;
-            const double ms_e = ges_alloc.total_ctas > 0
-                                    ? layer_ms * (static_cast<double>(eb) /
-                                                  static_cast<double>(ges_alloc.total_ctas))
-                                    : 0.0;
-            ges_prof_.record(layer, e, slots_e, hidden_, expert_inter_, 4, ghw, sb, ms_e,
-                             slots_e);
-          }
-          (void)active_experts;
-          ges_sched_.end_layer(ges_wl, ges_alloc);
-          if (ges_mode_ != ges::Mode::Performance && ges_credit_cfg_ <= 0 && ges_feedback_) {
-            const double metric = (ges_mode_ == ges::Mode::Energy && power_w > 0.0)
-                                      ? layer_ms * power_w
-                                      : layer_ms;
-            (void)ges_ctrl_.observe(metric);
-          }
-          ++ges_layers_;
-          ges_ms_ += layer_ms;
-          ges_gu_ms_ += gu_ms;
-          ges_dn_ms_ += dn_ms;
-          ges_slots_ += nact;
-          ges_ctas_issued_ += ges_alloc.total_ctas + down_ctas;
-          ges_ctas_credit_ += ges_alloc.credit_total;
-          ges_last_credit_ = ges_credit_this;
-          if (ges_layers_ <= 3 || ges_layers_ % 50 == 0)
-            std::fprintf(stderr,
-                         "[ges] layer %d credit=%d ctas=%d gu=%.3fms dn=%.3fms total=%.3fms "
-                         "power=%.1fW\n",
-                         layer, ges_credit_this, ges_alloc.total_ctas, gu_ms, dn_ms,
-                         layer_ms, power_w);
         }
         fused_done = true;
       }
@@ -5207,9 +4619,6 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       continue;
     }
     if (e >= gpu_n) {
-      // t9: pull this CPU-placed expert through the GPU when the offload runtime
-      // holds its device bytes; any failure falls through to the host paths.
-      if (offload_layer && offload_expert(e, m)) continue;
       if (cpu_batched) continue;   // already computed in the batched host pass above
       if (ENGINE_ENV_ON("ENGINE_DBG_CPULAYER") && n_tokens == 2 && layer >= 17)
         std::fprintf(stderr, "[cpulayer] layer %d e=%d quant_branch=%d host_f32=%zu\n", layer, e,
@@ -6399,10 +5808,6 @@ void DenseRunner::load_config_snapshot() {
   // t6: fused Q4_K_M kernel gates + MoE expert-offload runtime config.
   q4km_decode_on_ = cfg.get_bool("q4km_decode");
   q4km_prefill_on_ = cfg.get_bool("q4km_prefill");
-  moe_offload_on_ = cfg.get_bool("moe_offload");
-  moe_hot_mb_ = static_cast<int>(cfg.get_int("moe_hot_mb"));
-  moe_warm_mb_ = static_cast<int>(cfg.get_int("moe_warm_mb"));
-  moe_prefetch_depth_ = static_cast<int>(cfg.get_int("moe_prefetch_depth"));
   vram_extend_ = cfg.get_bool("vram_extend");
   vram_auto_layers_ = cfg.get_bool("vram_auto_layers");
   vram_auto_layers_max_ = static_cast<int>(cfg.get_int("vram_auto_layers_max"));

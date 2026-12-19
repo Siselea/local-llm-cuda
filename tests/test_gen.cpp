@@ -152,34 +152,6 @@ int main(int argc, char** argv) {
       return n > 0 ? 0 : 1;
     }
 
-    // ---- MTP speculative decoding -------------------------------------------
-    // Same greedy contract as the loop below (a draft is only kept where the target
-    // model's own arg-max agrees), so `gen:` must be identical to the plain path.
-    if (engine::config::mtp_mode() == engine::config::MtpMode::On && r.mtp_available()) {
-      runner::DenseRunner::SpecStats st;
-      std::vector<int> sgen = r.spec_generate(ids, n_gen, &st);
-      std::printf("gen:");
-      for (int t : sgen) std::printf(" %d", t);
-      std::printf("\n");
-      std::fprintf(stderr, "[time] prefill %d tokens: %.1f ms (spec path)\n",
-                   static_cast<int>(ids.size()), st.prefill_ms);
-      const double alpha =
-          st.drafted > 0 ? static_cast<double>(st.accepted) / st.drafted : 0.0;
-      std::fprintf(stderr,
-                   "[mtp] k=%d rounds=%d drafted=%d accepted=%d alpha=%.3f "
-                   "draft %.2f ms/round verify %.2f ms/round\n",
-                   st.k, st.rounds, st.drafted, st.accepted, alpha,
-                   st.rounds ? st.draft_ms / st.rounds : 0.0,
-                   st.rounds ? st.verify_ms / st.rounds : 0.0);
-      if (st.decode_tokens > 0)
-        std::fprintf(stderr, "[time] decode %.2f ms/token (%.0f tok/s, %d tokens, spec)\n",
-                     st.decode_ms / st.decode_tokens,
-                     st.decode_tokens * 1000.0 / st.decode_ms, st.decode_tokens);
-      else
-        std::fprintf(stderr, "[time] decode n/a (too few rounds)\n");
-      return 0;
-    }
-
     // warm up lazy initialisation (first forward pays for it). Use two tokens so the
     // batch GEMM (cuBLAS) path is initialised too.
     // optional: feed the prompt one token at a time (exercises the recurrent states)

@@ -5,6 +5,12 @@
 
 ## 未发布
 
+### 代码精简（约 -52%）
+
+- 删除与推理无关的周边：Win32 启动器（`launcher.cpp` / `serve.cpp` 的 HTTP 服务与 WebUI /
+  `http_server.cpp` / `webui_select.cpp` / `webui/`）、GES（`ges.*` / `ges_energy.*` / 相关测试）、
+  MTP 投机解码（`mtp.cpp`）、MoE 专家 CPU 卸载（`moe_offload.*`）以及 `tools/` 下的 Python 工具链。
+
 ### 新增
 
 - **`cuda-check` + Windows CUDA 依赖预检**（`include/engine/cuda_precheck.h` /
@@ -177,3 +183,4 @@
 - `acquire()` 对冷文件源是调用线程上的同步读，冷 miss 会阻塞当前 token 的该专家。
 - 未在 device-router 路径采集 `observe()` 所需的 int 专家 id（host router 路径已接）。
 - `qwen4exp`（Qwen4-35B-A3B GGUF）与 MXFP4 专家（gpt-oss-20b）仍不可加载。
+

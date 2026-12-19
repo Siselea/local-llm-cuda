@@ -148,9 +148,7 @@ void DenseRunner::load_q35_linear(int i, LayerW& w) {
 
 void DenseRunner::load_q35_ffn(int i, LayerW& w) {
   const std::string p = "blk." + std::to_string(i) + ".";
-  // The MTP block lives past ir_.n_layer, so its descriptor is not in ir_.layers.
-  const ir::LayerDesc& ldesc =
-      (ir_.mtp_block >= 0 && i == ir_.mtp_block) ? ir_.mtp_desc : ir_.layers[i];
+  const ir::LayerDesc& ldesc = ir_.layers[i];
   if (ir_.moe.n_expert && ldesc.n_expert_tensors > 0) {
     w.is_moe = true;
     auto has = [&](const std::string& n) {
@@ -198,12 +196,7 @@ void DenseRunner::load_q35_ffn(int i, LayerW& w) {
     // Layer-granular placement: a whole MoE layer either keeps every expert in VRAM or
     // none (run_moe has the CPU fallback). Keeping all 40 layers resident overflows a
     // 12 GB card and the driver starts paging.
-    if (ir_.mtp_block >= 0 && i == ir_.mtp_block) {
-      // The MTP block is placed explicitly (mtp_gpu): a GPU-resident draft layer saves
-      // a host round-trip + DDR read on every speculative step.
-      gpu_n = mtp_gpu_experts_ < 0 ? 0 : std::min(mtp_gpu_experts_, ne_all);
-      moe_idx = -2;
-    } else if (gpu_moe_layers_ >= 0 && gpu_experts_ < 0) {
+    if (gpu_moe_layers_ >= 0 && gpu_experts_ < 0) {
       int idx = 0;
       for (int j = 0; j < i; ++j)
         if (ir_.layers[j].n_expert_tensors > 0) ++idx;
@@ -503,24 +496,6 @@ void DenseRunner::run_q35_linear_attn(int layer, int n_tokens, int start_pos) {
                     &kd,   &vd,  &pb,   &pa,  &palog, &pdt, &pbeta, &pg, &nvh, &raw};
     const int nb = (C + 255) / 256;
     cuda::launch(k_gdprep_, nb + 1, 1, 1, 256, 1, 1, 0, args);
-  } else if (spec_snapshot_ && n_tokens > 1) {
-    // Speculative verification: advance the causal conv one token at a time and
-    // snapshot the conv history after every position so the rejected draft tokens can
-    // be rolled back.  One launch per token is numerically identical to the batched
-    // kernel (gd_conv_state only reads the last K-1 rows / the previous state).
-    int Cc = C, Kk = K;
-    void* pw = L.q35.conv_w.data();
-    void* ps = L.q35.conv_state.data();
-    for (int t = 0; t < n_tokens; ++t) {
-      int T = 1;
-      void* px = static_cast<float*>(q35_mixed_.data()) + static_cast<size_t>(t) * C;
-      void* py = static_cast<float*>(q35_conv_.data()) + static_cast<size_t>(t) * C;
-      void* args[] = {&px, &pw, &ps, &py, &T, &Cc, &Kk};
-      cuda::launch(k_gdconv_, 1, 1, 1, 256, 1, 1, 0, args);
-      void* args2[] = {&px, &ps, &T, &Cc, &Kk};
-      cuda::launch(k_gdstate_, 64, 1, 1, 256, 1, 1, 0, args2);
-      if (t + 1 < n_tokens) ssm_save_conv(layer, t);
-    }
   } else {
   // conv1d + silu (writes to q35_conv_), then refresh the conv state
   {
@@ -591,7 +566,7 @@ void DenseRunner::run_q35_linear_attn(int layer, int n_tokens, int start_pos) {
   // [n_vh][VD][KD].  Only zero-initialised state is ever uploaded, so the layout
   // choice is local to this launch.  `kh_mode` carries the GGUF (block repeat) vs
   // HF (repeat_interleave) q/k->v head broadcast, see the top of this function.
-  if (!(spec_snapshot_ && n_tokens > 1)) {
+  {
     int T = n_tokens, nvh = nh, nkh_ = nkh, kd = KD, vd = VD;
     int khm = kh_mode;
     void* pq = q35_q_.data();
@@ -629,28 +604,6 @@ void DenseRunner::run_q35_linear_attn(int layer, int n_tokens, int start_pos) {
       cuda::launch(k_gddelta128_, nh, 1, 1, 512, 1, 1, 0, args);
     } else {
       cuda::launch(k_gddelta_, nh, 1, 1, VD, 1, 1, static_cast<size_t>(2 * KD) * 4, args);
-    }
-  }
-  if (spec_snapshot_ && n_tokens > 1) {
-    // Same split as the conv above: the delta rule is a per-token recurrence, so a
-    // loop of T=1 launches reproduces the batched result exactly while letting us save
-    // the recurrent state after every position.
-    for (int t = 0; t < n_tokens; ++t) {
-      int T = 1, nvh = nh, nkh_ = nkh, kd = KD, vd = VD, khm = kh_mode;
-      void* pq = static_cast<float*>(q35_q_.data()) + static_cast<size_t>(t) * S.key_dim;
-      void* pk = static_cast<float*>(q35_k_.data()) + static_cast<size_t>(t) * S.key_dim;
-      void* pv = static_cast<float*>(q35_v_.data()) + static_cast<size_t>(t) * S.value_dim;
-      void* pg = static_cast<float*>(q35_g_.data()) + static_cast<size_t>(t) * nh;
-      void* pbeta = static_cast<float*>(q35_beta_.data()) + static_cast<size_t>(t) * nh;
-      void* pS = L.q35.rec_state.data();
-      void* po = static_cast<float*>(q35_o_.data()) + static_cast<size_t>(t) * S.value_dim;
-      void* dargs[] = {&pq, &pk, &pv, &pg, &pbeta, &pS, &po, &T, &nvh, &nkh_, &kd, &vd, &khm};
-      if (gd_delta_128_ && k_gddelta128_ && KD == 128 && VD == 128) {
-        cuda::launch(k_gddelta128_, nh, 1, 1, 512, 1, 1, 0, dargs);
-      } else {
-        cuda::launch(k_gddelta_, nh, 1, 1, VD, 1, 1, static_cast<size_t>(2 * KD) * 4, dargs);
-      }
-      if (t + 1 < n_tokens) ssm_save_rec(layer, t);
     }
   }
   // gated RMSNorm over the value head dim

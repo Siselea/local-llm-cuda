@@ -28,32 +28,18 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install "ziglang>=0.13"
 
-      - name: Install capstone (CPU-baseline instruction check)
-        shell: bash
-        run: python -m pip install "capstone>=5"
-
       - name: Build every target with build.sh
         shell: bash
         run: bash build.sh
-
-      - name: Check CPU baseline (no AVX-512; x86_64-v3, Haswell 2013+)
-        shell: bash
-        run: |
-          set -euo pipefail
-          grep -q -- "-mcpu=" build.sh || {
-            echo "build.sh must pin the CPU baseline (-mcpu=x86_64_v3); zig defaults to -mcpu=native"
-            exit 1
-          }
-          python tools/check_cpu_baseline.py build/engine.exe build/launcher.exe
 
       - name: Verify produced binaries (PE subsystem smoke)
         shell: bash
         run: |
           set -e
-          ls -lh build/engine.exe build/launcher.exe
+          ls -lh build/engine.exe
           python - <<'PY'
           import struct, pathlib
-          for name, want in [("build/engine.exe", 3), ("build/launcher.exe", 2)]:
+          for name, want in [("build/engine.exe", 3)]:
               data = pathlib.Path(name).read_bytes()[:0x400]
               pe = struct.unpack_from("<I", data, 0x3C)[0]
               sub = struct.unpack_from("<H", data, pe + 24 + 68)[0]
@@ -62,36 +48,18 @@ jobs:
           PY
 
   sanity:
-    name: sanity (shell/python/README links)
+    name: sanity (shell syntax)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Bash syntax of every script
+      - name: Bash syntax of build.sh
         shell: bash
         run: |
           set -e
-          for f in build.sh tools/*.sh; do
-            bash -n "$f"
-          done
-          echo "bash -n: OK ($(ls tools/*.sh | wc -l) tools scripts + build.sh)"
-
-      - name: Python syntax of every tool
-        shell: bash
-        run: |
-          set -e
-          python -m py_compile tools/*.py
-          echo "py_compile: OK"
-
-      - name: README local links
-        shell: bash
-        run: python tools/check_readme_links.py
+          bash -n build.sh
+          echo "bash -n: OK (build.sh)"
 
   private-paths:
     name: no-private-paths

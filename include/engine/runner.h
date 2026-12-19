@@ -10,11 +10,8 @@
 #include <fstream>
 
 #include "engine/cuda.h"
-#include "engine/ges.h"
-#include "engine/ges_energy.h"
 #include "engine/ir.h"
 #include "engine/kernel_select.h"
-#include "engine/moe_offload.h"
 
 namespace runner {
 
@@ -118,73 +115,7 @@ class DenseRunner {
   int n_moe_layers() const;
   int cpu_moe_layers() const;
 
-  // ---- MTP / speculative decoding -------------------------------------------
-  // Available when the GGUF carries a `nextn` (multi-token-prediction) block and the
-  // loaded MTP weights are usable (`mtp` config).  Nothing here is model-name based:
-  // the block is found from the presence of `blk.N.nextn.*` tensors (ir.mtp_block).
-  bool mtp_available() const { return mtp_ok_; }
-  struct SpecStats {
-    int k = 0;              // drafts per round
-    int rounds = 0;
-    int drafted = 0;        // total draft tokens proposed
-    int accepted = 0;       // total draft tokens accepted
-    int verify_fwd = 0;     // batch forwards used for verification
-    int fell_back = 0;      // rounds that used the serial fallback
-    double draft_ms = 0;    // time spent drafting
-    double verify_ms = 0;   // time spent verifying
-    double total_ms = 0;    // prefill + all rounds
-    double prefill_ms = 0;  // target-model prefill + MTP context pass
-    double decode_ms = 0;   // rounds after the first (steady state)
-    int decode_tokens = 0;  // tokens emitted in that window
-  };
-  // Greedy speculative generation.  Prefills `prompt`, then emits exactly `n_gen`
-  // tokens; the output is token-for-token identical to the plain greedy loop because
-  // a draft is only kept when the target model's own arg-max agrees with it.
-  std::vector<int> spec_generate(const std::vector<int>& prompt, int n_gen, SpecStats* st);
 
-  // ---- incremental greedy speculative decoding (used by `engine serve --mtp`) ----
-  // spec_begin() must be called right after a SINGLE-CALL prompt prefill whose
-  // residual rows are still in x_ (row `last_row` produced `first_token`).  It
-  // seeds the MTP attention history and the hidden state used by the draft chain.
-  // spec_round() then drafts up to k tokens, verifies them with one batched
-  // forward, appends [pending, accepted drafts...] to `emit`, and updates the
-  // waiting token to the bonus token that follows the accepted prefix.
-  // The emitted sequence is token-for-token identical to plain greedy decoding
-  // (a draft is kept only when the target model's own arg-max agrees).
-  // Returns false when MTP is unavailable or the context is nearly exhausted;
-  // the caller then falls back to the plain single-token loop.
-  bool spec_begin(const std::vector<int>& prompt_ids, int first_token, int last_row);
-  bool spec_round(int k, std::vector<int>* emit, SpecStats* st = nullptr);
-  void spec_end() { spec_active_ = false; }
-  int spec_pending() const { return spec_pending_; }
-
-  // P0 self-test hook: draft the token that should follow `tok` at position `pos`,
-  // given the residual stream that produced it (x_ row `row`).  Returns the draft id
-  // and, when `h_out` is given, the MTP block output hidden state (chain drafting).
-  int mtp_draft(int tok, int pos, int row);
-  // Draft accuracy instrumentation: run a plain greedy loop and compare each MTP
-  // draft against the token the target model actually picks.  Prints a summary.
-  void mtp_accuracy(const std::vector<int>& prompt, int n_gen, int verbose);
-
-  // ---- prefix-cache state (single slot) ------------------------------------
-  // Hybrid qwen35 models carry recurrent state (conv + gated-delta-net state) that
-  // is NOT part of the attention KV cache.  A prefix-cache hit therefore has to
-  // restore that state in addition to reusing the KV cache.  Pure-attention models
-  // have no such state and only need the KV cache (pos = cached length), so the
-  // save/restore calls below are cheap no-ops returning true for them.
-  //
-  // The server uses ONE slot: it snapshots the recurrent state right after the
-  // conversation-history part of a prompt has been prefilled, and restores it when
-  // the next request shares that history as a prefix (multi-turn chat).
-  bool prefix_state_supported() const { return ir_.ssm.variant != "none"; }
-  // Bytes required by one slot (0 = pure-attention model, no snapshot needed).
-  size_t prefix_state_bytes() const;
-  // Snapshot / restore the recurrent state of the sequence processed so far.
-  // Returns false when the model is hybrid and the slot cannot be allocated
-  // (out of VRAM) or an invalid slot is requested; callers then fall back to a
-  // full prefill.
-  bool prefix_state_save(int slot);
-  bool prefix_state_restore(int slot);
 
   // --kernel-calibrate: micro-benchmark the GEMV kernels on this model's real
   // shapes and cache the winner per shape.  Returns the number of entries
@@ -319,39 +250,6 @@ class DenseRunner {
     int cpu_ffn_graph_state = 0;   // 0 = execute + record on the first decode call, 2 = replay
   };
 
-  // ---- MTP / speculative decoding internals --------------------------------
-  bool spec_active_ = false;      // incremental spec decode in progress
-  int spec_pending_ = -1;         // token waiting to be emitted next
-  int spec_pos_ = 0;              // model position for the next draft round
-  bool mtp_ok_ = false;
-  int mtp_block_ = -1;                  // block index of the MTP layer
-  int mtp_gpu_experts_ = 0;             // MTP-block experts kept in VRAM (0 = host)
-  QTensor mtp_eh_;                      // nextn.eh_proj [2*hidden, hidden]
-  cuda::Buffer mtp_enorm_, mtp_hnorm_;  // embedding / hidden RMSNorm weights
-  cuda::Buffer mtp_shn_;                // nextn.shared_head_norm (head norm)
-  cuda::Buffer mtp_cat_;                // [2H] concat(enorm(emb), hnorm(h))
-  cuda::Buffer mtp_emb_, mtp_h_;        // [H] draft token embedding / chained hidden
-  cuda::Buffer mtp_hrow_;               // [H] residual row captured from the target
-  cuda::PinnedBuffer mtp_pin_;          // top-k / logits staging
-  std::vector<float> mtp_emb_host_;     // dequantised embedding scratch
-  // Verification-mode plumbing (used by run_pipeline / forward_impl).
-  bool verify_multi_head_ = false;      // per-row arg-max of the quantized head
-  std::vector<int> verify_argmax_;      // one arg-max per verified row
-  // Per-token recurrent-state snapshots for rollback (gated delta net layers).
-  bool spec_snapshot_ = false;          // linear layers write per-token slots
-  int ssm_slots_ = 0;                   // slots currently allocated
-  cuda::Buffer ssm_rec_slots_, ssm_conv_slots_;
-  std::vector<size_t> ssm_rec_off_, ssm_conv_off_;  // byte offset per layer
-  size_t ssm_rec_stride_ = 0, ssm_conv_stride_ = 0;  // bytes of one slot
-  void load_mtp();
-  void ensure_ssm_slots(int nslots);
-  void ssm_save_conv(int layer, int slot);
-  void ssm_save_rec(int layer, int slot);
-  void ssm_restore(int slot);
-  void mtp_build_input(int tok);
-  int head_argmax_mtp();
-  void mtp_prefill_ctx(const std::vector<int>& toks, int n);
-  void verify_rows_forward(const std::vector<int>& tokens, int pos);
 
   // ---- generic extended dense path (metadata-driven architectures) --------
   void load_ext_layer(int i, LayerW& w);
@@ -373,7 +271,6 @@ class DenseRunner {
   int ext_norm_plus1_ = -1;        // -1 auto/direct, 0 direct, 1 (1+w)
 
   void load_weights();
-  void wire_expert_offload();  // t6: register MoE expert host sources with the offload runtime
   void run_layer(int layer, int n_tokens, int start_pos);
   void run_layer_body(int layer, int n_tokens, int start_pos);
   cuda::PinnedBuffer hn_pin_, rl_pin_, logits_pin_;
@@ -785,15 +682,6 @@ class DenseRunner {
   void* q4km_prefill_ = nullptr;  // q4km_gemm_prefill: fused dequant+GEMM, prefill path
   bool q4km_decode_on_ = false;   // config gate q4km_decode (default on)
   bool q4km_prefill_on_ = false;  // config gate q4km_prefill (default off)
-  bool moe_offload_on_ = false;   // config gate moe_offload (default on)
-  int moe_hot_mb_ = 384;          // hot tier budget (MiB)
-  int moe_warm_mb_ = 192;         // warm tier budget (MiB)
-  int moe_prefetch_depth_ = 2;    // prefetch depth for the offload runtime
-  std::unique_ptr<moe_offload::MoeOffloadRuntime> moe_offload_rt_;  // t6: two-tier expert cache
-  // t9: latched false when the GPU expert math cannot run for this model (no dequant
-  // scratch for a multi-token quantized GEMM, unsupported type): the CPU-placed
-  // expert fast path then stays off and the host path serves those experts.
-  bool moe_offload_math_ok_ = true;
   void* dq_q4k_ = nullptr;
   void* dq_q5k_ = nullptr;
   void* dq_q6k_ = nullptr;
@@ -881,7 +769,6 @@ class DenseRunner {
   void* k_f16tof32_ = nullptr;
   void* k_transpf16_ = nullptr;
   void* k_moegateup_ = nullptr;
-  void* k_moegateup_ges_ = nullptr;   // per-slot CTA budget variants (GES)
   void* k_moeroute_ = nullptr;
   void* k_zerofill_ = nullptr;
   void* k_routergemm_ = nullptr;
@@ -898,45 +785,11 @@ class DenseRunner {
   void* k_moegateupdev_ = nullptr;
   void* k_modeowndev_ = nullptr;
   void* k_modeown_ = nullptr;
-  void* k_modeown_ges_ = nullptr;
   void* k_modeowndev_det_ = nullptr;
   void* k_modeown_det_ = nullptr;
   // deterministic decode reductions (config deterministic = auto|on|off): fixed-order
   // MoE down-scatter + split-K GEMV fallbacks instead of float atomicAdd reductions.
   bool deterministic_ = true;
-  // ---- GES (GPU Energy Super): per-expert CTA budget scheduling -------------------
-  // Off unless the config key ges_mode is set (off|performance|balanced|energy).
-  // The decision logic lives in ges.h (pure logic, unit-tested by test_ges_core) and the
-  // NVML energy monitor in ges_energy.h (test_ges_energy); the runner owns the device
-  // buffers, the CUDA event timing and the per-layer decision loop around the fused
-  // decode MoE kernels (docs/GES-ENERGY-DESIGN.md).
-  void ges_init();
-  void ges_write_report();
-  ges::Mode ges_mode_ = ges::Mode::Off;
-  bool ges_inited_ = false;
-  bool ges_ctrl_inited_ = false;
-  bool ges_feedback_ = true;
-  bool ges_energy_ = true;
-  int ges_credit_cfg_ = 0;
-  std::string ges_report_;
-  ges::Scheduler ges_sched_;
-  ges::FeedbackController ges_ctrl_;
-  ges::Profiler ges_prof_;
-  ges::EnergyAccumulator ges_energy_acc_;
-  ges::NvmlMonitor ges_nvml_;
-  bool ges_nvml_ok_ = false;
-  cuda::Event ges_ev0_, ges_ev1_, ges_ev2_;
-  cuda::Buffer ges_budget_gu_, ges_budget_dn_;
-  long long ges_layers_ = 0;
-  long long ges_ctas_issued_ = 0;
-  long long ges_ctas_credit_ = 0;
-  long long ges_slots_ = 0;
-  double ges_ms_ = 0.0;
-  double ges_gu_ms_ = 0.0;
-  double ges_dn_ms_ = 0.0;
-  int ges_last_credit_ = 0;
-  double ges_last_power_w_ = 0.0;
-  double ges_energy_j_ = 0.0;
   void* k_gemvf32_ = nullptr;
   int n_tokens_cur_ = 1;   // tokens in the current forward (f32 GEMV dispatch)
   int dbg_matvec_ = 0;

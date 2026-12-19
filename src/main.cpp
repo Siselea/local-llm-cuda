@@ -31,7 +31,6 @@
 #include "engine/placement.h"
 #include "engine/planner.h"
 #include "engine/runner.h"
-#include "engine/serve.h"
 
 namespace {
 
@@ -132,7 +131,6 @@ int cmd_info(const std::string& path, bool json_mode) {
     w.key("q4_0"); w.uinteger(placement::kv_bytes_per_token(m, 2));
     w.key("f16"); w.uinteger(placement::kv_bytes_per_token(m, 3));
     w.end_obj();
-    w.key("mtp_layers"); w.integer(m.mtp_layers);
     w.key("quant_mix"); w.begin_obj();
     for (const auto& [name, bytes] : m.quant_mix) { w.key(name); w.uinteger(bytes); }
     w.end_obj();
@@ -273,7 +271,6 @@ void write_ir_json(json::Writer& w, const ir::Model& m, bool with_tensors) {
   w.key("experts"); w.uinteger(m.expert_bytes());
   w.end_obj();
 
-  w.key("mtp_layers"); w.integer(m.mtp_layers);
   w.key("warnings"); w.begin_arr();
   for (const auto& x : m.warnings) w.str(x);
   w.end_arr();
@@ -346,18 +343,8 @@ int cmd_plan(const std::string& path, int ctx, double vram_gib, bool vram_given,
              const std::string& json_out) {
   Loaded l = load(path);
   const auto& m = l.model;
-  // t6: expert-offload cache plan (moe_offload flags) for the placement report.
-  planner::OffloadBudget ob;
-  {
-    auto& cfg_plan = engine::config::Config::get();
-    if (cfg_plan.get_bool("moe_offload")) {
-      ob.hot_bytes = static_cast<uint64_t>(cfg_plan.get_int("moe_hot_mb")) << 20;
-      ob.warm_bytes = static_cast<uint64_t>(cfg_plan.get_int("moe_warm_mb")) << 20;
-      ob.prefetch_depth = cfg_plan.get_int("moe_prefetch_depth");
-    }
-  }
   auto p = planner::compute(m, ctx, kv_type, static_cast<uint64_t>(vram_gib * (1ull << 30)),
-                            planner::DEFAULT_VRAM_RESERVE, planner::DEFAULT_WORKSPACE, &ob);
+                            planner::DEFAULT_VRAM_RESERVE, planner::DEFAULT_WORKSPACE);
 
   // The placement decision and the pre-load ctx recommendation use the same memory
   // inputs as the budget plan.  --vram-gib / --host-gib simulate the device/host
@@ -539,12 +526,8 @@ void usage() {
                "                                 budget / per-layer placement plan + placement decision\n"
                "  run    <model> --ids 1,2,3 [--n 8]\n"
                "                                 greedy generate N tokens (interactive when tty)\n"
-               "  serve  <model> [--host 127.0.0.1] [--port 7030] [--ctx 4096]\n"
-               "                                 HTTP server: OpenAI /v1/chat/completions,\n"
-               "                                 /v1/completions, llama.cpp /completion,\n"
-               "                                 /health, /v1/models, /props, browser UI at /\n"
                "  models [--json|--plain|--tsv]   list the GGUF models found by the model scan\n"
-               "                                 (largest first; the index works with --pick)\n"
+               "                                 (largest first)\n"
                "  models --refresh [--progress] [--scan-depth N] [--min-size-mb N]\n"
                "                                 full-disk scan of all fixed/removable drives;\n"
                "                                 writes engine-models-cache.json (default: read cache)\n"
@@ -578,17 +561,7 @@ void usage() {
                "  --model-dir DIR   extra model scan directory (repeatable / ';'-separated);\n"
                "                    scanned before the built-in dirs, so it can reorder discovery\n"
                "\n"
-               "run options: --ids <a,b,c> --n <count>\n"
-               "serve options: --host <addr> --port <n> --ctx <n> --serve-ctx <n>\n"
-               "               --model auto       pick the largest model found by the scan\n"
-               "               --pick N           use model #N from `engine models`\n"
-               "               --open-browser     open the chat UI once the server is ready\n"
-               "               --api-key <token>  require Bearer/X-API-Key from non-loopback clients\n"
-               "               --webui <ours|llama|builtin>  chat UI at / (default ours: webui/app.html;\n"
-               "                                  llama: webui/index.html; missing file = startup error)\n"
-               "               --require-auth-for-loopback  also require it for loopback (health exempt)\n"
-               "               --default-max-tokens / --default-temperature / --default-p\n"
-               "               --default-top-k / --default-repeat-penalty\n");
+               "run options: --ids <a,b,c> --n <count>\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -890,8 +863,8 @@ StartupProbe probe_model(const std::string& path) {
   return p;
 }
 
-void interactive_startup(const std::string& path, const ir::Model& m, bool for_serve,
-                         bool ctx_given, bool n_given, int* n_gen, StartupChoices* ch) {
+void interactive_startup(const std::string& path, const ir::Model& m, bool ctx_given,
+                         bool n_given, int* n_gen, StartupChoices* ch) {
   auto& cfg = engine::config::Config::get();
   ch->active = true;
   const placement::MemoryInfo vram = placement::device_memory();
@@ -1061,7 +1034,7 @@ void interactive_startup(const std::string& path, const ir::Model& m, bool for_s
   }
 
   // ---- 4) generation length (`run` only) ------------------------------------
-  if (!for_serve && !n_given) {
+  if (!n_given) {
     std::string line;
     read_prompt_line(("\n[interactive] tokens to generate [" + std::to_string(*n_gen) + "] > ").c_str(),
                      &line);
@@ -1110,7 +1083,7 @@ int main(int argc, char** argv) {
   std::string out, json_out, ids_arg;
   bool with_tensors = true, force = false;
   bool n_given = false, vram_given = false;
-  bool models_json = false, plain_out = false, tsv_out = false, open_browser = false;
+  bool models_json = false, plain_out = false, tsv_out = false;
   bool cuda_check_json = false;
   bool models_refresh = false, models_no_scan = false, models_progress = false;
   int scan_depth = 7;
@@ -1122,7 +1095,6 @@ int main(int argc, char** argv) {
   bool wants_print_config = false;
   for (int i = start; i < argc; ++i)
     if (std::strcmp(argv[i], "--print-config") == 0) wants_print_config = true;
-  int pick = -1;
   int n_gen = 4, kv_type = -1, row_cap = 512;
   double vram = 12.0, host = 32.0;
   bool host_given = false;
@@ -1151,8 +1123,6 @@ int main(int argc, char** argv) {
       }
       else if (a == "--plain") plain_out = true;
       else if (a == "--tsv") tsv_out = true;
-      else if (a == "--pick") pick = std::stoi(need("--pick"));
-      else if (a == "--open-browser") open_browser = true;
       else if (a == "--refresh") models_refresh = true;
       else if (a == "--no-scan") models_no_scan = true;
       else if (a == "--progress") models_progress = true;
@@ -1255,39 +1225,7 @@ int main(int argc, char** argv) {
     size_t pi = 0;
     if (path.empty() && pi < positional.size()) path = positional[pi++];
 
-    const bool is_serve = cmd == "serve";
     const bool is_run = cmd == "run";
-
-    // `serve` can resolve the model itself, without a path on the command line:
-    //   --model auto  -> largest model found by the scan
-    //   --pick N      -> the N-th entry of `engine models` (used by 启动.bat)
-    if (is_serve) {
-      const engine::model_scan::Report report =
-          engine::model_scan::scan_cached_or_quick(model_extra_dirs());
-      if (path == "auto") {
-        if (report.entries.empty()) {
-          std::fputs(engine::model_scan::no_models_hint(report).c_str(), stderr);
-          return 1;
-        }
-        path = report.entries.front().path;
-        std::printf("[models] auto -> %s\n", path.c_str());
-      } else if (path.empty() && pick >= 0) {
-        if (report.entries.empty()) {
-          std::fputs(engine::model_scan::no_models_hint(report).c_str(), stderr);
-          return 1;
-        }
-        if (pick < 1 || pick > static_cast<int>(report.entries.size())) {
-          std::fprintf(stderr, "error: --pick %d out of range (1..%zu)\n", pick,
-                       report.entries.size());
-          std::fputs(engine::model_scan::format_table(report).c_str(), stdout);
-          return 2;
-        }
-        path = report.entries[static_cast<size_t>(pick - 1)].path;
-        std::printf("[models] pick %d -> %s\n", pick, path.c_str());
-      } else if (!path.empty() && pick >= 0) {
-        std::fprintf(stderr, "[models] note: explicit model path given; ignoring --pick\n");
-      }
-    }
 
     // ---- interactive startup + metadata probe (run/serve, before any allocation) ----
     // The prompt must run before the model loads because ctx / kv_type decide the KV
@@ -1296,7 +1234,7 @@ int main(int argc, char** argv) {
     // so scripted startup is unchanged.
     StartupProbe probe;
     StartupChoices choices;
-    if (is_serve || is_run) {
+    if (is_run) {
       if (path.empty() && interactive_available()) path = prompt_model_path();
       if (path.empty()) {
         // No model and no prompt (pipe / CI / --yes): still show what the scan
@@ -1307,9 +1245,7 @@ int main(int argc, char** argv) {
           std::fputs(engine::model_scan::no_models_hint(report).c_str(), stderr);
         } else {
           std::fputs(engine::model_scan::format_table(report).c_str(), stderr);
-          std::fprintf(stderr,
-                       "\n[models] no model selected; pass a path or use "
-                       "`engine.exe models` + `serve --pick N`\n");
+          std::fprintf(stderr, "\n[models] no model selected; pass a path or use `engine.exe models`\n");
         }
         usage();
         return 1;
@@ -1317,10 +1253,8 @@ int main(int argc, char** argv) {
       probe = probe_model(path);
       if (interactive_available()) {
         if (probe.ok) {
-          const bool ctx_given =
-              is_serve ? (cfg.was_set("ctx") || static_cast<int>(cfg.get_int("serve_ctx")) > 0)
-                       : cfg.was_set("ctx");
-          interactive_startup(path, probe.model, is_serve, ctx_given, n_given, &n_gen, &choices);
+          const bool ctx_given = cfg.was_set("ctx");
+          interactive_startup(path, probe.model, ctx_given, n_given, &n_gen, &choices);
           std::string apply_err;
           if (!apply_startup_choices(choices, &apply_err)) {
             std::fprintf(stderr, "error: %s\n", apply_err.c_str());
@@ -1342,95 +1276,6 @@ int main(int argc, char** argv) {
       const int ctx = cfg.was_set("ctx") ? static_cast<int>(cfg.get_int("ctx")) : 8192;
       return cmd_plan(path, ctx, vram, vram_given, host, host_given,
                       kv_type < 0 ? kv_type_from_cfg() : kv_type, row_cap, json_out);
-    }
-    if (is_serve) {
-      engine::serve::Options o;
-      o.model = path;
-      o.host = cfg.get_string("serve_host");
-      o.port = static_cast<int>(cfg.get_int("serve_port"));
-      o.open_browser = open_browser;
-      const int serve_ctx = static_cast<int>(cfg.get_int("serve_ctx"));
-      if (serve_ctx > 0) o.ctx = serve_ctx;
-      else if (cfg.was_set("ctx")) o.ctx = static_cast<int>(cfg.get_int("ctx"));
-      else o.ctx = 4096;
-      o.ctx_requested = o.ctx;  // /props + clamp ledger report the original request
-      // Placement ledger + policy gate: full accounting before the runner allocates
-      // the KV cache.  `auto` (the default) is advisory: it prints where the weights
-      // will live and refuses only when the model cannot fit at all or the user
-      // explicitly requested the unimplemented SSD path.
-      if (probe.ok) {
-        const int kv_type = kv_type_from_cfg();
-        int ledger_ctx = o.ctx;
-        if (ledger_ctx <= 0) {
-          const placement::MemoryInfo vram = placement::device_memory();
-          ledger_ctx = placement::estimate_ctx(
-                           probe.model, kv_type, vram.valid ? vram.free_bytes : 0,
-                           placement_reserve_bytes(),
-                           static_cast<int>(cfg.get_int("prefill_rows")))
-                           .max_ctx;
-          if (ledger_ctx <= 0) ledger_ctx = 4096;
-          std::fprintf(stderr, "[placement] ctx=auto -> ledger uses %d tokens\n", ledger_ctx);
-        }
-        const int rc = announce_placement(probe.model, ledger_ctx, kv_type, o.ctx > 0);
-        if (rc != 0) return rc;
-      }
-      o.default_max_tokens = static_cast<int>(cfg.get_int("default_max_tokens"));
-      o.default_temperature = cfg.get_double("default_temperature");
-      o.default_top_p = cfg.get_double("default_top_p");
-      o.default_top_k = static_cast<int>(cfg.get_int("default_top_k"));
-      o.default_repetition_penalty = cfg.get_double("default_repeat_penalty");
-      // API-key auth (audit v0.1.9 #2); empty = disabled (previous behaviour).
-      o.api_key = cfg.get_string("serve_api_key");
-      o.require_auth_for_loopback = cfg.get_bool("serve_require_auth_loopback");
-      // Chat UI selection (ours = webui/app.html, llama = webui/index.html, builtin).
-      o.webui = cfg.get_string("serve_webui");
-      // `--ctx` accepts any positive integer, and a clamp may only happen when the KV
-      // cache physically does not fit.  serve::run() therefore reports measured
-      // infeasibility back as ctx_suggested (rc=4) or a load failure with positive ctx
-      // (rc=5); retry with the suggested/estimated ctx and keep `ctx_requested` intact so
-      // the final /props + startup log show requested -> actual and the clamp reason.
-      int ctx_try = o.ctx;
-      int rc = -1;
-      // At most 2 measured-clamp retries (3 attempts): a reload of a 20 GiB MoE model
-      // costs 60-90 s, and the pre-load split-MoE budget above should make the first
-      // attempt fit; the retry chain is only a fallback for estimates we cannot make
-      // before loading.
-      constexpr int kServeAttempts = 3;
-      for (int attempt = 0; attempt < kServeAttempts; ++attempt) {
-        engine::serve::Options opts_try = o;
-        opts_try.ctx = ctx_try;
-        opts_try.ctx_suggested = 0;
-        rc = engine::serve::run(opts_try);
-        if (rc == 4 && opts_try.ctx_suggested > 0 && opts_try.ctx > 0 &&
-            attempt + 1 < kServeAttempts) {
-          std::fprintf(stderr,
-                       "[ctx] measured clamp: requested %d does not fit; retrying with --ctx %d "
-                       "(attempt %d/%d: adjusting ctx from measured free VRAM)\n",
-                       o.ctx_requested, opts_try.ctx_suggested, attempt + 1, kServeAttempts);
-          ctx_try = opts_try.ctx_suggested;
-          continue;
-        }
-        if (rc == 5 && probe.ok && o.ctx > 0 && attempt + 1 < kServeAttempts) {
-          // Load OOM with a positive ctx.  Estimate the largest ctx that fits from the
-          // model structure + measured free VRAM, then let serve measure it again.
-          const int kv_type = kv_type_from_cfg();
-          const placement::MemoryInfo vram = placement::device_memory();
-          const placement::CtxFit fit = placement::estimate_ctx(
-              probe.model, kv_type, vram.valid ? vram.free_bytes : 0,
-              placement_reserve_bytes(), static_cast<int>(cfg.get_int("prefill_rows")));
-          int next = fit.max_ctx > 0 ? std::min(fit.max_ctx, std::max(1, ctx_try - 1))
-                                     : std::max(1, ctx_try * 3 / 4);
-          if (next >= ctx_try) next = std::max(1, ctx_try * 3 / 4);
-          std::fprintf(stderr,
-                       "[ctx] load failed with ctx=%d; retrying with --ctx %d (max ctx that fits "
-                       "the VRAM budget=%d, attempt %d/%d)\n",
-                       ctx_try, next, fit.max_ctx, attempt + 1, kServeAttempts);
-          ctx_try = next;
-          continue;
-        }
-        break;
-      }
-      return rc;
     }
     if (is_run) {
       std::string ids_text = ids_arg;

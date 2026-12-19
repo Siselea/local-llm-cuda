@@ -37,20 +37,6 @@ const OptionDef kDefs[] = {
      0, 0,
      "use the fused Q4_K dequant+GEMM prefill kernel (q4km_gemm_prefill) instead of "
      "dequant-to-f16 + cuBLAS; experimental, default off pending A/B on target models"},
-    {"moe_offload", "ENGINE_MOE_OFFLOAD", "no-moe-offload", true, false, Type::Bool, "false",
-     0, 0,
-     "register MoE expert host sources with the two-tier offload runtime (t5); "
-     "off by default: eager registration pins the full expert bytes host-side and OOMs "
-     "(cuMemAllocHost) on 20GB+ MoE models with 32GB RAM - see docs/reports/T7-BENCHMARK.md"},
-    {"moe_hot_mb", "ENGINE_MOE_HOT_MB", "moe-hot-mb", true, false, Type::Int, "384",
-     0, 8192,
-     "device bytes reserved for the hot expert tier of the offload cache"},
-    {"moe_warm_mb", "ENGINE_MOE_WARM_MB", "moe-warm-mb", true, false, Type::Int, "192",
-     0, 8192,
-     "device bytes reserved for the warm expert tier of the offload cache"},
-    {"moe_prefetch_depth", "ENGINE_MOE_PREFETCH_DEPTH", "moe-prefetch-depth", true, false,
-     Type::Int, "2", 0, 64,
-     "experts predicted per layer for prefetch by the offload runtime"},
     // ---------------- model / run shape ----------------
     {"model", "ENGINE_MODEL", "model", true, false, Type::String, "",
      0, 0, "model path (.gguf file or safetensors directory)"},
@@ -215,36 +201,6 @@ const OptionDef kDefs[] = {
      "still contain Q5_1). Env ENGINE_NO_DEV_ROUTE disables, ENGINE_DEV_ROUTE forces on"},
     {"keep_gpu_busy", "ENGINE_KEEP_GPU_BUSY", "keep-gpu-busy", false, false, Type::Bool, "false",
      0, 0, "run a clock warmer on a second stream during CPU expert layers"},
-    // ---------------- GES — GPU Energy Super (docs/GES-DESIGN.md) ----------------
-    {"ges_mode", "GES_MODE", "ges-mode", true, false, Type::String, "off",
-     0, 0,
-     "GES CTA-budget scheduling for GPU-resident MoE decode experts: off (default, "
-     "bit-identical baseline) | performance (full CTA budget per expert slot) | "
-     "balanced (controller tunes the budget from layer time) | energy (controller tunes "
-     "the budget from measured GPU energy per layer). Only the host-routed fused decode "
-     "path (n_tokens==1, all experts on GPU) is covered; prefill / CPU-offloaded layers "
-     "keep the existing kernels"},
-    {"ges_credit", "GES_CREDIT", "ges-credit", true, false, Type::Int, "0",
-     0, 1 << 20,
-     "GES static credit override (total CTAs per MoE layer for gate/up; down is scaled "
-     "by its own tiles). 0 = policy default / feedback controller. >0 pins the budget "
-     "and disables the feedback controller (bench sweeps, 'GES Static Allocation')"},
-    {"ges_feedback", "GES_FEEDBACK", "ges-feedback", true, false, Type::Bool, "true",
-     0, 0,
-     "let the GES feedback controller tune the credit total in balanced/energy mode "
-     "(false = static policy credit; used to separate GES Static vs Dynamic in A/B)"},
-    {"ges_energy", "GES_ENERGY", "ges-energy", true, false, Type::Bool, "false",
-     0, 0,
-     "read GPU power/energy through nvml.dll for the energy mode and Joules-per-token "
-     "reporting; default off because the per-layer NVML sample costs ~1 ms/layer "
-     "(measured), energy mode forces it on; when NVML is unavailable GES keeps "
-     "scheduling and reports N/A"},
-    {"ges_report", "GES_REPORT", "ges-report", true, false, Type::String, "",
-     0, 0,
-     "path of the JSON GES report (profiler top experts, scheduler/controller stats, "
-     "energy J/token, per-layer budget trace); empty = no file (summary still on stderr "
-     "with ENGINE_DBG_GES=1)"},
-
     // ---------------- model semantics overrides (IR is authoritative) ----------------
     {"norm_plus1", "ENGINE_NORM_PLUS1", "norm-plus1", true, false, Type::Int, "-1",
      -1, 1, "RMSNorm zero-centred (+1) interpretation: -1 auto, 0 off, 1 force"},
@@ -317,26 +273,6 @@ const OptionDef kDefs[] = {
     {"head_topk", "ENGINE_NO_HEAD_TOPK", "no-head-topk", false, true, Type::Bool, "true", 0, 0,
      "reduce the decode logits row to the top-k on the device and transfer only k pairs "
      "(the full 0.4-1 MB row download costs ~0.27 ms/token on WDDM)"},
-    // ---------------- MTP / speculative decoding ----------------
-    {"mtp", "ENGINE_MTP", "mtp", false, false, Type::String, "auto", 0, 0,
-     "MTP greedy speculative decoding: auto|on|off.  on = load the model's nextn (MTP) "
-     "block and use it for greedy generation; the draft prefix is kept only where the "
-     "target model's own arg-max agrees, but the k+1-row verify batch is not yet "
-     "token-identical to the plain greedy loop for long outputs (measured first "
-     "divergence at token 42-115, docs/reports/MTP-V012.md), so auto (default) stays "
-     "disabled and only logs that the block was found.  Use --mtp on to opt in."},
-{"mtp_k", "ENGINE_MTP_K", "mtp-k", true, false, Type::Int, "2", 1, 3,
-     "chained MTP draft tokens per speculative round (1-3)"},
-    {"mtp_gpu", "ENGINE_NO_MTP_GPU", "no-mtp-gpu", false, true, Type::Bool, "true", 0, 0,
-     "keep the MTP block's routed experts in VRAM when they fit (falls back to the host "
-     "otherwise, which costs a host sync per draft step)"},
-    {"mtp_vram_margin_mb", "ENGINE_MTP_VRAM_MARGIN_MB", "mtp-vram-margin", true, false,
-     Type::Int, "256", 0, 1 << 20,
-     "free-VRAM headroom required before the MTP layer's experts are placed on the GPU"},
-    {"mtp_ctx_prefill", "ENGINE_NO_MTP_CTX_PREFILL", "no-mtp-ctx-prefill", false, true,
-     Type::Bool, "true", 0, 0,
-     "populate the MTP layer's own attention history for the prompt in one batched pass "
-     "(otherwise the draft layer attends over a zeroed KV window and acceptance drops)"},
     {"deterministic", "ENGINE_DETERMINISTIC", "deterministic", false, false, Type::String,
      "auto", 0, 0,
      "bit-reproducible greedy decode: auto|on|off.  auto (default) and on replace the two "
@@ -496,72 +432,6 @@ const OptionDef kDefs[] = {
      false, Type::Int, "256", 0, 1 << 20,
      "Q4_K/Q5_0 use the 2-warp split-K kernel when n_out <= this (default 256 = 8 "
      "rows/block x 32 blocks, the row count that covers a 32-SM device)"},
-
-    // ---------------- HTTP server (engine serve) ----------------
-    {"serve_host", "ENGINE_SERVE_HOST", "host", true, false, Type::String, "127.0.0.1",
-     0, 0, "HTTP bind address for `engine serve` (127.0.0.1 = local only, 0.0.0.0 = LAN)"},
-    {"serve_port", "ENGINE_SERVE_PORT", "port", true, false, Type::Int, "7030",
-     1, 65535, "HTTP port for `engine serve` (OpenAI + llama.cpp compatible API)"},
-    {"serve_api_key", "ENGINE_API_KEY", "api-key", true, false, Type::String, "",
-     0, 0,
-     "serve: require this token from non-loopback clients via 'Authorization: Bearer' or "
-     "'X-API-Key' (loopback is exempt unless --require-auth-for-loopback; /health stays "
-     "public). Empty = disabled; the value is never printed by --print-config"},
-    {"serve_require_auth_loopback", "ENGINE_REQUIRE_AUTH_LOOPBACK",
-     "require-auth-for-loopback", false, false, Type::Bool, "false", 0, 0,
-     "serve: also require the API key for loopback clients (health/monitor endpoints "
-     "stay public)"},
-    {"serve_webui", "ENGINE_WEBUI", "webui", true, false, Type::String, "ours", 0, 0,
-     "serve: chat UI served at /: ours = webui/app.html (default), llama = "
-     "webui/index.html (llama.cpp), builtin = the minimal page compiled into engine.exe. "
-     "A missing/unreadable file or unknown value is a startup error; there is no "
-     "silent fallback to builtin. ENGINE_WEBUI_FILE overrides the file for ours/llama"},
-    {"serve_ctx", "ENGINE_SERVE_CTX", "serve-ctx", true, false, Type::Int, "0",
-     0, 1 << 20,
-     "context size used by `engine serve`; 0 = --ctx when given, else 4096 (KV is "
-     "allocated at startup, so this is the per-request prompt+generation limit). "
-     "/props reports n_ctx (actual) and n_ctx_requested (0 = auto)"},
-    {"default_max_tokens", "ENGINE_DEFAULT_MAX_TOKENS", "default-max-tokens", true, false,
-     Type::Int, "1048576", 1, 1 << 20,
-     "serve: max_tokens when the request does not set it (default = unlimited within ctx; "
-     "reasoning models emit a long thinking block before the answer)"},
-    {"default_temperature", "ENGINE_DEFAULT_TEMPERATURE", "default-temperature", true, false,
-     Type::Float, "0.8", 0.0, 10000.0,
-     "serve: temperature when the request does not set it (0 = greedy)"},
-    {"default_top_p", "ENGINE_DEFAULT_TOP_P", "default-top-p", true, false, Type::Float,
-     "0.95", 0.0, 1.0, "serve: top_p when the request does not set it"},
-    {"default_top_k", "ENGINE_DEFAULT_TOP_K", "default-top-k", true, false, Type::Int, "40",
-     0, 1 << 20, "serve: top_k when the request does not set it (0 = off)"},
-    {"default_repeat_penalty", "ENGINE_DEFAULT_REPEAT_PENALTY", "default-repeat-penalty",
-     true, false, Type::Float, "1.0", 0.0, 10000.0,
-     "serve: repetition_penalty when the request does not set it (1.0 = off)"},
-    {"serve_prefix_cache", "ENGINE_SERVE_PREFIX_CACHE", "prefix-cache", false, false,
-     Type::Bool, "true",
-     0, 0,
-     "serve: multi-turn prefix KV cache (reuse the shared conversation prefix instead of "
-     "re-prefilling the whole chat every request; hybrid models also snapshot/restore the "
-     "recurrent SSM state). --prefix-cache=0 disables it"},
-    {"serve_cache_align", "ENGINE_SERVE_CACHE_ALIGN", "cache-align", true, false,
-     Type::Int, "128", 0, 1 << 20,
-     "serve: prefix-cache snapshot alignment in tokens (0 = follow --prefill-rows). "
-     "A small alignment (e.g. 128) keeps the large prefill chunk for long prompts while "
-     "multi-turn cache hits only re-prefill the new tokens; cached vs full-prefill "
-     "outputs are verified token-for-token identical"},
-    {"serve_repeat_guard", "ENGINE_SERVE_REPEAT_GUARD", "repeat-guard", true, false,
-     Type::Int, "2", 0, 2,
-     "serve: degenerate-loop guard level: 0=off, 1=sentence level (3 identical "
-     "sentences in a row), 2=+character/phrase level (a 4..96-byte unit repeated 5x, "
-     "or a 16..48-byte phrase repeated >=4x in the last 512 bytes of the answer); "
-     "stops generation with finish_reason=repetition"},
-    {"serve_think_budget", "ENGINE_SERVE_THINK_BUDGET", "think-budget", true, false,
-     Type::Int, "512", 0, 1 << 20,
-     "serve: max tokens generated inside an open <think> block before the engine force-closes "
-     "it (forces </think> and continues with the answer; 0 = off). Stops Qwen3.x thinking "
-     "models from burning the whole reply budget on self-narration"},
-    {"serve_no_limit_tokens", "ENGINE_SERVE_NO_LIMIT_TOKENS", "no-limit-tokens", true, false,
-     Type::Int, "1024", 1, 1 << 20,
-     "serve: reply cap when the client asks for 'no limit' (max_tokens <= 0, the llama.cpp "
-     "webui sends -1); avoids multi-minute replies when thinking is enabled"},
 
     // ---------------- backends / paths ----------------
     {"nvrtc_path", "DSH_NVRTC_PATH", "nvrtc-path", true, false, Type::String, "",
@@ -1152,7 +1022,6 @@ void Config::print_effective(FILE* f) const {
     std::string val = it.raw;
     if (it.type == Type::Bool) val = it.b ? "true" : "false";
     // Never echo a configured secret (audit v0.1.9 #2).
-    if (d.key == "serve_api_key" && !val.empty()) val = "(set; hidden)";
     std::fprintf(f, "  %-*s = %-22s [%s]  %s\n", static_cast<int>(w), d.key, val.c_str(),
                  source_name(it.src), d.help);
   }
@@ -1262,23 +1131,6 @@ void apply_win_priority() {
 #endif
 }
 
-
-MtpMode mtp_mode() {
-  std::string v = Config::get().get_string("mtp");
-  for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  if (v == "1" || v == "on" || v == "true" || v == "yes") return MtpMode::On;
-  if (v == "0" || v == "off" || v == "false" || v == "no" || v == "none" || v.empty())
-    return MtpMode::Off;
-  return MtpMode::Auto;
-}
-
-const char* mtp_mode_name(MtpMode m) {
-  switch (m) {
-    case MtpMode::On: return "on";
-    case MtpMode::Off: return "off";
-    default: return "auto";
-  }
-}
 
 bool deterministic_mode() {
   std::string v = Config::get().get_string("deterministic");
