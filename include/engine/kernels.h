@@ -150,6 +150,20 @@ __device__ __forceinline__ void q4k_scale_min(int j, const unsigned char* q, int
     *mn = (q[j + 4] >> 4) | ((q[j] >> 2) & 0x30);
   }
 }
+
+// IQ4_NL 16-entry signed LUT, packed into two 64-bit constants so no
+// constant-memory symbol or local array is needed:
+// {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113}
+// Lives in kQuantCommon because both kDequantIQ4 (dequant) and kMoeFused
+// (fused IQ4_XS expert decode) use it, and some test modules include only
+// kQuantCommon + kMoeFused.
+__device__ __forceinline__ float iq4nl_lut(int i) {
+  const unsigned long long lo = 0xF6EADDCFBFAD9881ULL;
+  const unsigned long long hi = 0x7159453526190D01ULL;
+  const unsigned long long w = (i < 8) ? lo : hi;
+  const int v = (int)(signed char)((w >> (8 * (i & 7))) & 0xFFULL);
+  return (float)v;
+}
 )cuda";
 
 // one thread per element; grid = n_blocks, block = 256
@@ -237,18 +251,9 @@ extern "C" __global__ void dequant_q8_0(const unsigned char* __restrict__ blocks
 }
 )cuda";
 
-// IQ4_NL / IQ4_XS (qwen4exp).  The 16-entry signed LUT is packed into two 64-bit
-// constants so no constant-memory symbol or local array is needed:
-// {-127,-104,-83,-65,-49,-35,-22,-10, 1,13,25,38,53,69,89,113}
+// IQ4_NL / IQ4_XS (qwen4exp).  The 16-entry signed LUT (iq4nl_lut) lives in
+// kQuantCommon, which every module that compiles this string includes first.
 inline const char* kDequantIQ4 = R"cuda(
-__device__ __forceinline__ float iq4nl_lut(int i) {
-  const unsigned long long lo = 0xF6EADDCFBFAD9881ULL;
-  const unsigned long long hi = 0x7159453526190D01ULL;
-  const unsigned long long w = (i < 8) ? lo : hi;
-  const int v = (int)(signed char)((w >> (8 * (i & 7))) & 0xFFULL);
-  return (float)v;
-}
-
 // one thread per element; grid = n_blocks, block = 32
 extern "C" __global__ void dequant_iq4_nl(const unsigned char* __restrict__ blocks,
                                           float* __restrict__ out, long long n_blocks) {
@@ -2135,7 +2140,7 @@ __device__ __forceinline__ float qrow_dot(const unsigned char* __restrict__ W, l
       acc += d * (float)q[lane] * x[b * 32 + lane];
     }
     return acc;
-  } else {   // Q5_1
+  } else if (T == 4) {   // Q5_1
     const int nb = n_in / 32;
     const unsigned char* rp = W + row * nb * 24;
     float acc = 0.f;
@@ -2149,6 +2154,35 @@ __device__ __forceinline__ float qrow_dot(const unsigned char* __restrict__ W, l
       const int low = (lane < 16) ? (qs[lane] & 0xF) : (qs[lane - 16] >> 4);
       const int hi = (qh >> lane) & 1;
       acc += (d * (float)(low | (hi << 4)) + m) * x[b * 32 + lane];
+    }
+    return acc;
+  } else {   // 5 = IQ4_XS (type 23): 136-byte block of 256 values, 8 sub-blocks of 32.
+    // Lane mapping: lane owns 8 consecutive values -> sub-block ib = lane/4,
+    // byte offset inside the sub-block = (lane&1)*8 (low nibbles for lane&2==0,
+    // high nibbles for lane&2!=0), mirroring dequant_iq4_xs above.
+    const int nb = n_in / 256;
+    const unsigned char* rp = W + row * (long long)nb * 136;
+    const int k0 = lane * 8;
+    const int ib = lane >> 2;
+    const int boff = (lane & 1) * 8;
+    const bool high = (lane & 2) != 0;
+    float acc = 0.f;
+    for (int b = 0; b < nb; ++b) {
+      const unsigned char* p = rp + b * 136;
+      const float d = half_to_float(*(const unsigned short*)(p));
+      const unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
+      const int lo = (p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF;
+      const int hi = (int)((scales_h >> (2 * ib)) & 3u);
+      const float dl = d * (float)((lo | (hi << 4)) - 32);
+      const unsigned char* q = p + 8 + ib * 16 + boff;
+      const float* xp = x + b * 256 + k0;
+      float lp = 0.f;
+      for (int i = 0; i < 8; ++i) {
+        const int byte = q[i];
+        const int nib = high ? (byte >> 4) : (byte & 0xF);
+        lp += dl * iq4nl_lut(nib) * xp[i];
+      }
+      acc += lp;
     }
     return acc;
   }
@@ -2168,7 +2202,8 @@ __device__ __forceinline__ void qrows4(const unsigned char* __restrict__ W, long
                               : (T == 1) ? (long long)(n_in / 256) * 176
                               : (T == 2) ? (long long)(n_in / 256) * 210
                               : (T == 3) ? (long long)(n_in / 32) * 34
-                                         : (long long)(n_in / 32) * 24;
+                              : (T == 4) ? (long long)(n_in / 32) * 24
+                                         : (long long)(n_in / 256) * 136;
   const int nb_k = n_in / 256;
   const int nb_8 = n_in / 32;
   const int k0 = lane * 8;
@@ -2246,7 +2281,7 @@ __device__ __forceinline__ void qrows4(const unsigned char* __restrict__ W, long
         const signed char* q = (const signed char*)(p + 2);
         acc[r] += d * (float)q[lane] * x[b * 32 + lane];
       }
-    } else {   // Q5_1
+    } else if (T == 4) {   // Q5_1
       for (int b = 0; b < nb_8; ++b) {
         const unsigned char* p = rp + b * 24;
         const float d = half_to_float(*(const unsigned short*)(p));
@@ -2257,6 +2292,26 @@ __device__ __forceinline__ void qrows4(const unsigned char* __restrict__ W, long
         const int low = (lane < 16) ? (qs[lane] & 0xF) : (qs[lane - 16] >> 4);
         const int hi = (qh >> lane) & 1;
         acc[r] += (d * (float)(low | (hi << 4)) + m) * x[b * 32 + lane];
+      }
+    } else {   // 5 = IQ4_XS
+      for (int b = 0; b < nb_k; ++b) {
+        const unsigned char* p = rp + b * 136;
+        const float d = half_to_float(*(const unsigned short*)(p));
+        const unsigned int scales_h = (unsigned int)p[2] | ((unsigned int)p[3] << 8);
+        const int ib = lane >> 2;
+        const int lo = (p[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF;
+        const int hi = (int)((scales_h >> (2 * ib)) & 3u);
+        const float dl = d * (float)((lo | (hi << 4)) - 32);
+        const unsigned char* q = p + 8 + ib * 16 + (lane & 1) * 8;
+        const float* xp = x + b * 256 + k0;
+        const bool high = (lane & 2) != 0;
+        float lp = 0.f;
+        for (int i = 0; i < 8; ++i) {
+          const int byte = q[i];
+          const int nib = high ? (byte >> 4) : (byte & 0xF);
+          lp += dl * iq4nl_lut(nib) * xp[i];
+        }
+        acc[r] += lp;
       }
     }
   }
@@ -2269,7 +2324,8 @@ __device__ __forceinline__ void qrows4_t(int t, const unsigned char* W, long lon
   else if (t == 1) qrows4<1>(W, row0, x, n_in, lane, n_out, acc);
   else if (t == 2) qrows4<2>(W, row0, x, n_in, lane, n_out, acc);
   else if (t == 3) qrows4<3>(W, row0, x, n_in, lane, n_out, acc);
-  else qrows4<4>(W, row0, x, n_in, lane, n_out, acc);
+  else if (t == 4) qrows4<4>(W, row0, x, n_in, lane, n_out, acc);
+  else qrows4<5>(W, row0, x, n_in, lane, n_out, acc);
 }
 
 __device__ __forceinline__ float qrow_t(int t, const unsigned char* W, long long row,
@@ -2278,7 +2334,8 @@ __device__ __forceinline__ float qrow_t(int t, const unsigned char* W, long long
   if (t == 1) return qrow_dot<1>(W, row, x, n_in, lane);
   if (t == 2) return qrow_dot<2>(W, row, x, n_in, lane);
   if (t == 3) return qrow_dot<3>(W, row, x, n_in, lane);
-  return qrow_dot<4>(W, row, x, n_in, lane);
+  if (t == 4) return qrow_dot<4>(W, row, x, n_in, lane);
+  return qrow_dot<5>(W, row, x, n_in, lane);
 }
 
 // gate+up+silu for every active expert slot of one MoE layer

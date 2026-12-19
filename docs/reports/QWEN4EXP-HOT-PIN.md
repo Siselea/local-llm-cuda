@@ -17,6 +17,9 @@
   这**不是**排列映射错位。pin 结果本身可重复。
 - 与已提交的 `308b59e`（pin 合并）相比，本次只改了 `gd_norm_qk` 和一条调试打印
   （`ENGINE_DUMP_LOGITS`）。
+- 后续（§5）：给融合 MoE 内核补上 IQ4_XS（T=5）后，pin 路径 decode 从 148–155 降到
+  **74–76 ms/token（pin48/64）**，对默认 auto 197.4 是 **约 2.6×**，对融合前的 pin 是
+  **1.65–2.02×**；输出 token 与融合前逐位一致。
 
 ## 1. 阻断缺陷：prefill 非确定性（gd_norm_qk）
 
@@ -90,8 +93,8 @@ n=16：全 CPU 两跑完全一致 `325 3296 3296 631 631 631 631 631 603…`；
   （`[placement] expert_pin: 96/layer needs 6.09 GiB (free 10.97) - degrading to 48`）。
 - 与 `--gpu-layers 0 --no-vram-extend --threads 1` 的全 CPU 对照：prefill 6796 ms、
   decode 1608 ms/token（1 tok/s）；pin32 同条件下 4179 ms / 215.85 ms/token。
-- GES/批量融合的 `gpu_n<ne` 批量路径（原 batch-partial 任务）本次未实现；
-  当前 pin 仍走 per-expert 的 CUDA launch 路径。
+- 上表是融合 IQ4_XS 内核**之前**的 pin 读数（per-expert 的 dequant→cublas sgemm 路径）；
+  §5 的融合内核上线后同一配置再降 1.26–2.02×。
 
 ## 4. 复现
 
@@ -105,3 +108,44 @@ set ENGINE_DUMP_LOGITS=1  (run 时把 top-8 logits 打到 stderr)
 ```
 
 读数为 `--ids` prompt 的 5 个 id；`--n 16` 是生成 16 个新 token（含 prompt 不算）。
+
+## 5. 后续优化：IQ4_XS 融合 MoE 内核（2026-12-19）
+
+**动机**：qwen4exp 的专家 gate/up 是 IQ4_XS（type 23）、down 是 Q4_K，而 `kMoeFused` 的
+`qrow_dot` / `qrows4` 模板原先只实例化 T=0..4（Q4_K / Q5_K / Q6_K / Q8_0 / Q5_1）。
+`runner.cpp` 的 `type_id` 对 IQ4_XS 返回 -1 ⇒ `can_fuse` 与部分 GPU 的融合分支全部关闭，
+decode 每个专家要 `dequant_iq4_xs` 再 cublas sgemm。kernel prof（ENGINE_KPROF=1，pin32）：
+`dequant_iq4_xs` 40.67 ms / 628 calls = 22.6%，是第一热点。
+
+**改动**（未改数值约定）：
+
+- `include/engine/kernels.h`：`qrow_dot` 与 `qrows4` 新增 T=5（IQ4_XS：136 B / 256 值 /
+  8 个 32 值子块；lane→nibble 映射与 `dequant_iq4_xs` 完全一致），`qrow_t` / `qrows4_t`
+  分派 t==5，`qrows4` 的 row_bytes 也加 T==5 分支；`iq4nl_lut` 从 `kDequantIQ4` 移到
+  `kQuantCommon`（`kMoeFused` 现在依赖它，只拼 `kQuantCommon + kMoeFused` 的测试模块
+  才不会缺符号）。
+- `src/runner.cpp`：3 处 `type_id` lambda 增加 `if (t == "IQ4_XS") return 5;`。
+- 新增 `tests/test_moe_fused_iq4.cpp`（已接入 `build.sh`）：合成 IQ4_XS gate/up + Q4_K
+  down（另测 IQ4_XS down），以 `cpu::dequant_iq4_xs` 的 f64 点积为基准；7 checks
+  ALL PASS（rel_l2 ~1e-7）。回归：`test_ges_kernel` 45/45、`test_prop_moe_router` GREEN。
+
+**实测**（RTX 3060，`--ids 760,6511,314,9338,369 --n 16 --ctx 1024 --no-interactive`，
+修复后同一 prompt）：
+
+| 配置 | 融合前 ms/token | 融合后 ms/token | 提速 | gen（前后一致） |
+|---|---|---|---|---|
+| auto（默认 placement） | 197.42 | 205.21 | —（不变） | `325 3296 3296 631 631 …` |
+| pin16 | 164.85 | 130.92 | 1.26× | `74567 3296 3296 631 …` |
+| pin32 | 155.39 | 94.22 | 1.65× | `69961 3296 3296 631 631 631 631 631 603 …` |
+| pin64 | 153.74 | 80.26 | 1.92× | `34373 3296 3296 631 …` |
+| pin96→48 | 148.61 | 76.00 | 1.96× | `34373 3296 3296 631 …` |
+| pin128→64 | 150.24 | 74.42 | 2.02× | `34373 3296 3296 631 …` |
+
+- 所有 pin 配置的 greedy 生成 token 在融合前后逐位一致（含 pin32 两次重复跑一致）。
+- auto 不变：`gpu_moe_layers` 的满 GPU 层走 per-layer CUDA graph（`layer_graph_`），
+  `can_fuse` 要求 `!layer_graph_mode_`，所以融合内核只作用于 pin / `gpu_n < ne` 的部分
+  GPU 老路径（n_tokens==1 的 decode；prefill 不变）。融合后 pin48/64 对默认 auto 的
+  197.4 ms/token 是约 **2.6×** 端到端提速（decode）。
+- 日志：`build\q4_b_pin{16,32,64,96,128}.log`（融合前）与
+  `build\q4_fused_pin{16,32,32_b,64,96,128}.log`、`build\q4_fused_auto.log`（融合后）。
+- 复现：同 §4 的三条 pin 命令（融合已默认启用，无新开关）。

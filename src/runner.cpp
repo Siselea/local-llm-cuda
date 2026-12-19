@@ -4670,6 +4670,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       if (t == "Q6_K") return 2;
       if (t == "Q8_0") return 3;
       if (t == "Q5_1") return 4;
+      if (t == "IQ4_XS") return 5;
       return -1;
     };
     const int type_g = type_id(L.q_experts[0].type);
@@ -4935,6 +4936,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       if (t == "Q6_K") return 2;
       if (t == "Q8_0") return 3;
       if (t == "Q5_1") return 4;
+      if (t == "IQ4_XS") return 5;
       return -1;
     };
     const int type_g = type_id(L.q_experts[0].type);
@@ -5032,6 +5034,7 @@ void DenseRunner::run_moe(int layer, int n_tokens) {
       if (t == "Q6_K") return 2;
       if (t == "Q8_0") return 3;
       if (t == "Q5_1") return 4;
+      if (t == "IQ4_XS") return 5;
       return -1;
     };
     const int tg = type_id(L.q_experts[0].type), tu = type_id(L.q_experts[1].type),

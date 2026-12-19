@@ -95,3 +95,4 @@ build tests/test_ges_core.cpp test_ges_core.exe
 build tests/test_ges_energy.cpp test_ges_energy.exe
 build tests/test_ges_kernel.cpp test_ges_kernel.exe
 build tests/test_quant_iq.cpp test_quant_iq.exe
+build tests/test_moe_fused_iq4.cpp test_moe_fused_iq4.exe

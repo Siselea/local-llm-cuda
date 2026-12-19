@@ -52,6 +52,19 @@
   专家离载（≈5 tok/s，prefill 308 ms / decode 186 ms/token）；与 strata 参考仍不一致（未关闭）。
   详见 `docs/reports/QWEN4EXP-PORT.md`。
 
+- **qwen4exp 融合 MoE 内核支持 IQ4_XS**（`include/engine/kernels.h` 的 `qrow_dot` /
+  `qrows4` 新增 T=5，`src/runner.cpp` 的 `type_id` 映射 `IQ4_XS`，`iq4nl_lut` 移入
+  `kQuantCommon`）：qwen4exp 专家 gate/up 是 IQ4_XS，此前融合 decode 因类型不在 0..4 而关闭，
+  decode 每专家走 `dequant_iq4_xs` + cublas sgemm。现在 pin / `gpu_n<ne` 路径的
+  `n_tokens==1` decode 走 `moe_gateup_silu` + `moe_down_scatter` 融合内核。新增
+  `tests/test_moe_fused_iq4.cpp`（合成 IQ4_XS/Q4_K 权重，7 checks ALL PASS）。实测
+  RTX 3060 `--ids 760,6511,314,9338,369 --n 16 --ctx 1024`：pin32 155.39→94.22 ms/token
+  （1.65×）、pin64 153.74→80.26（1.92×）、pin96→48 148.61→76.00（1.96×）、pin128→64
+  150.24→74.42（2.02×）、pin16 164.85→130.92（1.26×）；生成 token 与融合前逐位一致。
+  默认 auto 的满 GPU 层走 per-layer CUDA graph（`can_fuse` 要求 `!layer_graph_mode_`），
+  不受影响（197.42→205.21，噪声）。pin48/64 对默认 auto 约 2.6×。详见
+  `docs/reports/QWEN4EXP-HOT-PIN.md` §5。
+
 ### 修复
 
 - **qwen4exp prefill 非确定性**（`include/engine/kernels.h` `gd_norm_qk`）：GDN 的 q/k
