@@ -276,7 +276,7 @@ launcher 的“上下文长度”是可编辑数字框（1..1048576）+ 对数�
 |---|---|---|---|---|---|
 | `dp4a_gemv` | `--no-dp4a-gemv` | `ENGINE_NO_DP4A_GEMV` | bool | `true` | Q5_K/Q6_K decode 使用 int8 dp4a GEMV |
 | `dp4a_q6k` | `--no-dp4a-q6k` | `ENGINE_NO_DP4A_Q6K` | bool | `true` | Q6_K dp4a；关闭回退 fp32 x4 路径 |
-| `tiny_sk` | `--no-tiny-sk` | `ENGINE_NO_TINY_SK` | bool | `true` | 小输出维（Q8_0, n_out<=128）split-K |
+| `tiny_sk` | `--no-tiny-sk` | `ENGINE_NO_TINY_SK` | bool | `true` | 小/中输出维（Q8_0, n_out<=2048）split-K（门槛见 `tiny_sk_max_nout`） |
 | `rms4` | `--no-rms4` | `ENGINE_NO_RMS4` | bool | `true` | float4 版 rmsnorm（1 个 block 的 norm 是延迟受限的：load/store 指令数 4× 减少，reduction 从 log2(blockDim) 次 `__syncthreads` 降到 1 次 warp-shuffle + 1 barrier）。要求宽度 %4==0 且 16 B 对齐，否则内核内自动回退标量路径 |
 | `head_topk_max` | `--head-topk-max` | `ENGINE_HEAD_TOPK_MAX` | int | `8` | decode head 在设备端算出的候选数（1–128）：`forward_topk` / `forward_topk_candidates` 最多返回这么多 (index, logit) 对，不把整行 logits（1 MB）拉回 host；给 sampling server 用 64/128 时可在候选内采样。kernel 上限 128 |
 | `head_topk` | `--no-head-topk` | `ENGINE_NO_HEAD_TOPK` | bool | `true` | decode 头在**设备端**把 logits 行归约成 top-5（`topk_partial` + `topk_final`），只回传 5 组 (index,value) 而不是整行（0.4–1 MB，WDDM 上 pinned D2H ~0.27 ms/token）；`forward()` 仍返回整行 logits，只有 `forward_topk()` 走快路径 |
@@ -296,7 +296,7 @@ launcher 的“上下文长度”是可编辑数字框（1..1048576）+ 对数�
 | `no_avx2` | `--no-avx2` | `ENGINE_NO_AVX2` | bool | `false` | CPU 量化 GEMV 禁用 AVX2 |
 | `cpu_moe_batch` | `--no-cpu-moe-batch` | `ENGINE_NO_CPU_MOE_BATCH` | bool | `true` | 批量 CPU MoE：每层只开 2 个并行区（gate+up、down），不再每个 matvec 唤醒一次线程池（env 反转：设了 env 就关闭） |
 | `cpu_int8` | `--cpu-int8 <n>` | `ENGINE_CPU_INT8` | int [0,2] | `1` | CPU 侧 int8 行内核（两级 int8 激活量化 + AVX2 `maddubs`，按量化类型/宽度分派，不按模型）：`0`=关闭（fp32 行内核）、`1`=默认，只在实测更快的量化类型上用（Q6_K 行；隔离 35B CPU 层配对中位 **−10.1%**，0.81→0.73 ms/层，覆盖 Coder 的 Q5_K/Q5_1 专家不受影响）、`2`=Q4_K 也用（实测更慢 +4.6%，仅供 A/B）。数值 rel_l2 ≤3.1e-5，见 `docs/CPU-INT8.md` |
-| `tiny_sk_max_nout` | `--tiny-sk-max-nout <v>` | `ENGINE_TINY_SK_MAX_NOUT` | int [0,1e6] | `128` | Q8_0 的 tiny-n_out split-K 门槛（n_out ≤ 该值才用）。默认 128 = 本机实测：再大时非 split 内核也能填满 SM |
+| `tiny_sk_max_nout` | `--tiny-sk-max-nout <v>` | `ENGINE_TINY_SK_MAX_NOUT` | int [0,1e6] | `2048` | Q8_0 的 tiny-n_out split-K 门槛（n_out ≤ 该值才用）。默认 2048 = 本机实测：qwen4exp 的 Q8_0 旁路矩阵（shexp/hc/ssm/attn k·v·o）n_out 在 4..2048，非 split 的 BM/单行 GEMV 只用 1-2 个 block、SM 大量闲置（pin32 94.2→63.9 ms/token）；Qwythos/DeepSeek-Coder/Huihui 上中性（±1 ms 或噪声内），Qwen3.5-9B 不变 |
 | `tiny_sk_min_nin` | `--tiny-sk-min-nin <v>` | `ENGINE_TINY_SK_MIN_NIN` | int [0,1e6] | `512` | 同上：n_in ≥ 该值才值得 split（512 = 至少 16 个 K-block，否则归约比省下的波次还贵） |
 | `cpu_pool_spin` | `--cpu-pool-spin <v>` | `ENGINE_POOL_SPIN` | int [0,1e6] | `512` | CPU worker 空闲自旋长度（PAUSE 次数，512 ≈ 20 µs），覆盖上一个并行区的尾部后再退回 condvar |
 | `attn_warp_ctx_mid` | `--attn-warp-mid <v>` | `ENGINE_ATTN_WARP_CTX_MID` | int [1,1e6] | `96` | cached-attention 的 warp 分桶下界：ctx 超过它用 16 warp 而不是 8。**CUDA-graph 分桶与 launch 用同一个函数**，capture/replay 一定一致；默认 96 = 本机实测 |

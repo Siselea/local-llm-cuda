@@ -353,9 +353,10 @@ const OptionDef kDefs[] = {
     {"q6k_split", "ENGINE_Q6K_SPLIT", "q6k-split", true, false, Type::Int, "0",
      0, 8, "pin the Q6_K dp4a split-K factor, 0 = auto"},
     {"tiny_sk_max_nout", "ENGINE_TINY_SK_MAX_NOUT", "tiny-sk-max-nout", true, false, Type::Int,
-     "128", 0, 1 << 20,
-     "Q8_0 split-K is used when n_out <= this (default 128 = measured: below it the "
-     "non-split GEMV leaves the SMs idle)"},
+     "2048", 0, 1 << 20,
+     "Q8_0 split-K is used when n_out <= this (default 2048 = measured on qwen4exp: its "
+     "Q8_0 side matrices are 256..2048 wide and the non-split GEMV leaves the SMs idle; "
+     "dense/MoE Q4_K_M models measured neutral)"},
     {"tiny_sk_min_nin", "ENGINE_TINY_SK_MIN_NIN", "tiny-sk-min-nin", true, false, Type::Int,
      "512", 0, 1 << 20,
      "Q8_0 split-K requires n_in >= this (default 512 = at least 16 K-blocks, otherwise "

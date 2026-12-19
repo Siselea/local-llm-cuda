@@ -65,6 +65,15 @@
   不受影响（197.42→205.21，噪声）。pin48/64 对默认 auto 约 2.6×。详见
   `docs/reports/QWEN4EXP-HOT-PIN.md` §5。
 
+- **Q8_0 tiny-n_out split-K 门槛默认 128 → 2048**（`src/config.cpp` 的 `tiny_sk_max_nout`，
+  `docs/CONFIG.md`）：qwen4exp 的 Q8_0 旁路矩阵（shexp / hc / ssm / attn k·v·o）n_out 只有
+  4..2048，旧 128 门槛让它们走 1-warp/32-row 的 block-major GEMV（n_out=512 时只有 2 个
+  block），SM 大量闲置；放宽后走 `Q80_TINY_SK` split-K。pin32（n16 ctx1024）3 对交替：
+  旧 128 中位 82.8 ms/token → 新默认 64.2（1.29×）。新默认下 pin128 中位 55.80 ms/token
+  （17.9 tok/s）：对默认 auto 168.81 约 3.0×、对融合前 pin 150.24 约 2.69×；生成 token 不变。
+  跨模型对照 Qwythos-9B / DeepSeek-Coder-V2-Lite / Huihui-35B / Qwen3.5-9B 中性。详见
+  `docs/reports/QWEN4EXP-HOT-PIN.md` §6。
+
 ### 修复
 
 - **qwen4exp prefill 非确定性**（`include/engine/kernels.h` `gd_norm_qk`）：GDN 的 q/k
